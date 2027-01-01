@@ -29,9 +29,16 @@ Also: a command palette, run a new task, CSV export, always on top, and remember
 
 Critical Windows processes cannot be ended from Vitaldeck.
 
+## Download
+
+Get `Vitaldeck-0.3.0-windows-x64.zip` from the [latest release](https://github.com/amit33748/vitaldeck/releases/latest),
+unzip it and open `Vitaldeck.exe`. Keep the `fonts` folder beside it. It needs the
+[Microsoft Visual C++ Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+The program is not code-signed, so Windows SmartScreen may warn you.
+
 ## Build
 
-There is no download yet, so build it from source. You need
+To build it from source you need
 [Blood](https://github.com/anomalyco/blood), LLVM, and the MSVC Build Tools with a Windows SDK.
 
 ```powershell
