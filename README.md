@@ -8,6 +8,12 @@ app written in [Blood](https://github.com/anomalyco/blood), in warm light and da
 
 [Build it](#build) · [What it does](#what-it-does) · [Administrator rights](#administrator-rights) · [Limits](#limits)
 
+![The Performance page: CPU graph, caches and 224 logical processors](assets/screens/performance.jpg)
+
+| Processes | Devices |
+|---|---|
+| ![The process list, filtered to background processes](assets/screens/processes.jpg) | ![The Devices page, with problem devices listed first](assets/screens/devices.jpg) |
+
 ## What it does
 
 | Page | You can |
