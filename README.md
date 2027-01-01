@@ -101,5 +101,5 @@ Settings are kept in `%LOCALAPPDATA%\taskman-settings.txt`.
 
 ## License
 
-No license has been chosen yet, so the code is not licensed for reuse. Cal Sans Text UI is used under the
+[MIT](LICENSE). The bundled Cal Sans Text UI font is not covered by it: it is used under the
 [SIL Open Font License](fonts/OFL.txt).
