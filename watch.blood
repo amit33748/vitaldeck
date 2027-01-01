@@ -44,7 +44,8 @@ pub shareable extern service UseSys {
 }
 
 const USER_SIZE: u64 = 668u64
-const USERS_MAX: u32 = 64u32
+/// Room for this many holders is tried first; Windows says when a file has more.
+const USERS_FIRST: u32 = 64u32
 
 /// The PIDs of the processes that have a file open, according to Windows' Restart Manager.
 pub fn users_of(path: str) -> Vec<u32> needs { UseSys, MemSys } {
@@ -56,25 +57,34 @@ pub fn users_of(path: str) -> Vec<u32> needs { UseSys, MemSys } {
     let wide = wz(path)
     let text = mem_alloc(wide.len() * 2u64)
     let names = mem_alloc(8u64)
-    let info = mem_alloc(USER_SIZE * USERS_MAX.to_u64())
     defer {
         if text != 0u64 { mem_free(text) }
         if names != 0u64 { mem_free(names) }
-        if info != 0u64 { mem_free(info) }
     }
-    if text == 0u64 || names == 0u64 || info == 0u64 { return out }
+    if text == 0u64 || names == 0u64 { return out }
     mem_write(text, wide.view_of())
     // The list of file names is one pointer to that text.
     let pointer: Vec<u16> = []
     for i in 0..4u64 { pointer.push(((text >> (i.to_u32() * 16u32)) & 0xFFFFu64).to_u16()) }
     mem_write(names, pointer.view_of())
     if UseSys.register(session, 1u32, names, 0u32, 0u64, 0u32, 0u64) != 0u32 { return out }
-    let needed: u32 = 0u32
-    let count = USERS_MAX
-    let reasons: u32 = 0u32
-    if UseSys.list(session, mut needed, mut count, info, mut reasons) != 0u32 { return out }
-    let raw = mem_read(info, USER_SIZE * count.to_u64())
-    for i in 0..count.to_u64() { out.push(u32_at(raw.view_of(), i * USER_SIZE)) }
+    let room = USERS_FIRST
+    for _attempt in 0..4u64 {
+        let info = mem_alloc(USER_SIZE * room.to_u64())
+        if info == 0u64 { break }
+        let needed: u32 = 0u32
+        let count = room
+        let reasons: u32 = 0u32
+        let status = UseSys.list(session, mut needed, mut count, info, mut reasons)
+        if status == 0u32 {
+            let raw = mem_read(info, USER_SIZE * count.to_u64())
+            for i in 0..count.to_u64() { out.push(u32_at(raw.view_of(), i * USER_SIZE)) }
+        }
+        mem_free(info)
+        // ERROR_MORE_DATA: ask again with room for what Windows counted, and a few that may have joined.
+        if status != 234u32 { break }
+        room = needed + 16u32
+    }
     out
 }
 

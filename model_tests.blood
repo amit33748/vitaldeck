@@ -264,3 +264,10 @@ test "the scripts built into the program match the .ps1 files" {
     assert encoded_command(DRIVERS_SCRIPT, "").len() < 30000u64
     assert encoded_command(SENSORS_SCRIPT, "").len() < 30000u64
 }
+
+test "chart spans are named by the time they cover" {
+    assert span_label(60u64, .Normal) == "1 min"
+    assert span_label(60u64, .High) == "30 s"
+    assert span_label(3600u64, .Normal) == "1 h"
+    assert span_label(3600u64, .Low) == "4 h"
+}

@@ -27,6 +27,19 @@ pub enum Filter { All, Apps, Background }
 @derive(Copy, Eq)
 pub enum Speed { High, Normal, Low, Paused }
 
+/// How much time a chart of that many samples covers at this speed.
+pub fn span_label(samples: u64, speed: Speed) -> str {
+    let half_seconds: u64 = match speed {
+        .High => 1u64
+        .Low => 8u64
+        _ => 2u64
+    }
+    let seconds = samples * half_seconds / 2u64
+    if seconds >= 3600u64 { "${seconds / 3600u64} h" }
+    else if seconds >= 60u64 { "${seconds / 60u64} min" }
+    else { "${seconds} s" }
+}
+
 @derive(Copy, Eq)
 pub enum ServiceSort { Name, Description, Pid, Status, Group }
 
@@ -1282,7 +1295,8 @@ pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, Svc
                 if s.detail is .Some(d) {
                     let name = s.rows[i].name.clone()
                     let priority = d.priority
-                    toggle_rule(mut s, move name, priority, priority == PRIORITY_LOW)
+                    // Only the priority: remembering "Low" must not switch efficiency mode on.
+                    toggle_rule(mut s, move name, priority, false)
                 }
             }
         }

@@ -115,7 +115,7 @@ fn heading(mut v: ui.View<Msg>, p: Pal, title: str, sub: str, value: str, rgb: u
 }
 
 /// The main graph in a framed surface with its scale written around it.
-fn graph(mut v: ui.View<Msg>, p: Pal, key: str, caption: str, ceiling: str, history: [f32], rgb: u32, top: f32, w: f32, h: f32, span: u64) {
+fn graph(mut v: ui.View<Msg>, p: Pal, key: str, caption: str, ceiling: str, history: [f32], rgb: u32, top: f32, w: f32, h: f32, span: u64, speed: Speed) {
     let frame = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(12.0) })
     let quiet = ink(mut v, p.muted, 11.5, FACE_UI)
     v.col(key, ui.Box { gap: 6.0, style: frame }) { mut v =>
@@ -126,11 +126,11 @@ fn graph(mut v: ui.View<Msg>, p: Pal, key: str, caption: str, ceiling: str, hist
         }
         chart(mut v, p, "plot", history, w, h, rgb, top, true, span)
         v.row("under", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
-            v.text("a", "${span} samples ago", quiet)
+            v.text("a", "${span_label(span, speed)} ago", quiet)
             v.space()
-            toggle(mut v, p, "m1", "1 min", 60.0, span == 60u64, .Span(60u64))
-            toggle(mut v, p, "m10", "10 min", 66.0, span == 600u64, .Span(600u64))
-            toggle(mut v, p, "h1", "1 hour", 66.0, span == HISTORY, .Span(HISTORY))
+            toggle(mut v, p, "m1", span_label(60u64, speed), 60.0, span == 60u64, .Span(60u64))
+            toggle(mut v, p, "m10", span_label(600u64, speed), 66.0, span == 600u64, .Span(600u64))
+            toggle(mut v, p, "h1", span_label(HISTORY, speed), 66.0, span == HISTORY, .Span(HISTORY))
             v.space()
             v.text("b", "now", quiet)
         }
@@ -279,7 +279,7 @@ fn cpu_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32) {
     let spare = v.height() - (if s.run_open { 444.0 } else { 392.0 })
     let h: f32 = if spare * 0.45 > 200.0 { 200.0 } else if spare * 0.45 < 70.0 { 70.0 } else { spare * 0.45 }
     heading(mut v, p, "CPU", s.cpu_name, "${one_decimal(s.cpu)}%", p.cpu)
-    graph(mut v, p, "g", "Utilization", "100%", s.cpu_history.view_of(), p.cpu, 100.0, w, h, s.span)
+    graph(mut v, p, "g", "Utilization", "100%", s.cpu_history.view_of(), p.cpu, 100.0, w, h, s.span, s.speed)
     v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
         figure(mut v, p, "speed", "Speed", ghz(s.cpu_mhz))
         figure(mut v, p, "procs", "Processes", "${s.rows.len()}")
@@ -315,7 +315,7 @@ fn cpu_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32) {
 fn memory_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32, h: f32) {
     let reserved: u64 = if s.mem_info.installed > s.mem_total { s.mem_info.installed - s.mem_total } else { 0u64 }
     heading(mut v, p, "Memory", "${bytes_text(s.mem_info.installed)} fitted", "${one_decimal(percent(s.mem_used, s.mem_total))}%", p.mem)
-    graph(mut v, p, "g", "Memory in use", bytes_text(s.mem_total), s.mem_history.view_of(), p.mem, 100.0, w, h, s.span)
+    graph(mut v, p, "g", "Memory in use", bytes_text(s.mem_total), s.mem_history.view_of(), p.mem, 100.0, w, h, s.span, s.speed)
     v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
         figure(mut v, p, "used", "In use", bytes_text(s.mem_used))
         figure(mut v, p, "free", "Available", bytes_text(s.mem_total - s.mem_used))
@@ -346,7 +346,7 @@ fn memory_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32, h: f32) {
 fn disk_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
     let active = latest(s.disks[i].values)
     heading(mut v, p, "Disk ${s.disks[i].name}", volumes_text(s, s.disks[i].name), "${one_decimal(active)}%", p.disk)
-    graph(mut v, p, "g", "Active time", "100%", s.disks[i].values.view_of(), p.disk, 100.0, w, h, s.span)
+    graph(mut v, p, "g", "Active time", "100%", s.disks[i].values.view_of(), p.disk, 100.0, w, h, s.span, s.speed)
     v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
         figure(mut v, p, "read", "Read", rate_text(s.disks[i].now.to_u64()))
         figure(mut v, p, "write", "Write", rate_text(s.disks[i].other.to_u64()))
@@ -377,7 +377,7 @@ fn disk_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
 fn network_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
     let top = peak(s.nets[i].values)
     heading(mut v, p, "Network ${i}", s.nets[i].name, rate_text((s.nets[i].now + s.nets[i].other).to_u64()), p.net)
-    graph(mut v, p, "g", "Throughput", rate_text(top.to_u64()), s.nets[i].values.view_of(), p.net, top, w, h, s.span)
+    graph(mut v, p, "g", "Throughput", rate_text(top.to_u64()), s.nets[i].values.view_of(), p.net, top, w, h, s.span, s.speed)
     v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
         figure(mut v, p, "down", "Receive", rate_text(s.nets[i].now.to_u64()))
         figure(mut v, p, "up", "Send", rate_text(s.nets[i].other.to_u64()))
@@ -403,7 +403,7 @@ fn network_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32)
 fn gpu_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
     let quiet = ink(mut v, p.muted, 12.5, FACE_UI)
     heading(mut v, p, "GPU ${i}", s.cards[i].name, "${one_decimal(s.cards[i].usage)}%", p.gpu)
-    graph(mut v, p, "g", "Busiest engine", "100%", s.cards[i].history.view_of(), p.gpu, 100.0, w, h, s.span)
+    graph(mut v, p, "g", "Busiest engine", "100%", s.cards[i].history.view_of(), p.gpu, 100.0, w, h, s.span, s.speed)
     v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
         figure(mut v, p, "mem", "Dedicated memory", bytes_text(s.cards[i].memory))
         figure(mut v, p, "total", "Memory size", bytes_text(s.cards[i].memory_total))
@@ -458,7 +458,7 @@ fn thermal_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32) {
     }
     for i in 0..s.zones.len() {
         v.col_at("z", i, ui.Box {}) { mut v =>
-            graph(mut v, p, "g", s.zones[i].name, celsius_text(s.zones[i].now), s.zones[i].values.view_of(), p.danger, 110.0, w, 100.0, s.span)
+            graph(mut v, p, "g", s.zones[i].name, celsius_text(s.zones[i].now), s.zones[i].values.view_of(), p.danger, 110.0, w, 100.0, s.span, s.speed)
         }
     }
 }
