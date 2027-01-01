@@ -1135,7 +1135,7 @@ fn move_selection(mut s: State, down: bool) {
 
 /// Why this app will not end or freeze a process, or "" when it will.
 fn guarded(pid: u32, name: str) -> str needs { TaskSys, ShellSys } {
-    if pid == ShellSys.own_pid() { return "That is Task Manager itself. Close the window instead." }
+    if pid == ShellSys.own_pid() { return "That is Vitaldeck itself. Close the window instead." }
     if is_critical(pid, name) { return "${name} is part of Windows. Ending or freezing it would crash the PC." }
     ""
 }

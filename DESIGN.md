@@ -1,4 +1,4 @@
-# Task Manager design
+# Vitaldeck design
 
 **Scene:** someone whose PC feels slow opens this to find the culprit in a few seconds.
 **Register:** product tool. Dense, quiet, keyboard friendly.

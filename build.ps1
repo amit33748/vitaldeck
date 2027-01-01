@@ -1,5 +1,5 @@
-# Builds TaskManager.exe and stores the app icon in it (Blood has no way to do that itself).
-param([string]$Out = "TaskManager.exe")
+# Builds Vitaldeck.exe and stores the app icon in it (Blood has no way to do that itself).
+param([string]$Out = "Vitaldeck.exe")
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 & "$PSScriptRoot\make_scripts.ps1"

@@ -1,10 +1,10 @@
-# Task Manager
+# Vitaldeck
 
 A Windows task manager written in [Blood](https://github.com/anomalyco/blood), with light and dark themes.
 
 ## Run
 
-Double-click `TaskManager.exe`. Keep the `fonts` folder beside it. Before running it as administrator,
+Double-click `Vitaldeck.exe`. Keep the `fonts` folder beside it. Before running it as administrator,
 put it where ordinary programs cannot write, such as a folder under Program Files.
 
 ## Build
@@ -22,7 +22,7 @@ powershell -ExecutionPolicy RemoteSigned -File build.ps1
 `drivers.ps1` and `sensors.ps1` are built into the program, so no script file is read when it runs. After
 changing one, run `build.ps1` (or `make_scripts.ps1`) to regenerate `scripts.blood`.
 
-Close a running `TaskManager.exe` before rebuilding. The tests read the real machine, and one of them
+Close a running `Vitaldeck.exe` before rebuilding. The tests read the real machine, and one of them
 starts a `ping.exe` to act on.
 
 ## Pages

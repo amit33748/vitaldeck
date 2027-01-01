@@ -1,6 +1,6 @@
 namespace taskman
 
-const TITLE: str = "Task Manager"
+const TITLE: str = "Vitaldeck"
 
 /// Cal Sans Text UI, loaded from the `fonts` folder beside the program.
 pub const FACE_UI: u8 = 16u8

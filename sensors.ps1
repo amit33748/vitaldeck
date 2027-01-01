@@ -1,7 +1,7 @@
 # Reads the temperature sensors of the board's management controller (BMC) through the IPMI driver
 # that ships with Windows. It only reads. Needs administrator rights.
 #
-# Task Manager starts this when it runs as administrator. To see the readings yourself, run in an
+# Vitaldeck starts this when it runs as administrator. To see the readings yourself, run in an
 # administrator PowerShell:  powershell -ExecutionPolicy RemoteSigned -File sensors.ps1 -Once
 param(
     [int]$Parent = 0,

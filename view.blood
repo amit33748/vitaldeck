@@ -162,7 +162,7 @@ fn rail(mut v: ui.View<Msg>, s: State) {
     let cpu = v.spring("cpu-meter", s.cpu, motion.REFLOW)
     let mem = v.spring("mem-meter", percent(s.mem_used, s.mem_total), motion.REFLOW)
     v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, gap: 4.0, style: side }) { mut v =>
-        v.text("brand", "Task Manager", brand)
+        v.text("brand", "Vitaldeck", brand)
         // No fill, so the rail shows through; the outline still marks it as a button.
         let clear = v.style(ui.Style {
             color: .Some(hex(p.muted)),
