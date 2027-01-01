@@ -24,7 +24,8 @@ fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
             initial_size: ui.Size { w: 1280.0, h: 800.0 },
             min: .Some(ui.Size { w: 1080.0, h: 640.0 }),
         },
-        capacity: 32768u64,
+        // Nodes the window can hold. Each costs memory whether used or not.
+        capacity: 8192u64,
         theme: if s.dark { .Dark } else { .Light },
     })
     // One timer per speed, so changing speed swaps timers.

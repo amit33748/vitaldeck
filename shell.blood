@@ -68,12 +68,9 @@ pub fn expand_env(s: str) -> str needs { ShellSys } {
     wide_units(dst.view_of())
 }
 
-/// Starts sensors.ps1 without a window. It inherits this program's rights and ends when it does.
-pub fn start_sensors(folder: str, out: str) -> bool needs { ShellSys } {
-    let verb = wz("open")
-    let file = wz(expand_env("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
-    let args = wz("-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File \"${folder}sensors.ps1\" -Parent ${ShellSys.own_pid()} -Out \"${out}\"")
-    ShellSys.execute(0u64, verb.view_of(), file.view_of(), .Some(args.view_of()), .None, 0i32) > 32u64
+/// Starts the built-in copy of sensors.ps1. It inherits this program's rights and ends when it does.
+pub fn start_sensors(out: str) -> bool needs { ShellSys } {
+    run_script(SENSORS_SCRIPT, "-Parent ${ShellSys.own_pid()} -Out ${ps_quote(out)}")
 }
 
 pub fn restart_elevated(path: str) -> bool needs { ShellSys } {

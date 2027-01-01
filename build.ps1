@@ -2,6 +2,7 @@
 param([string]$Out = "TaskManager.exe")
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
+& "$PSScriptRoot\make_scripts.ps1"
 blood build taskman.main -o $Out
 if ($LASTEXITCODE -ne 0) { throw "The build failed." }
 

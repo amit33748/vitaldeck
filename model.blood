@@ -92,6 +92,8 @@ pub enum Msg {
     ConfirmUpdate
     CloseUpdates
     JobTick
+    /// The wheel over the process list.
+    Wheel(f32)
     Span(u64)
     RememberRule
     PaletteToggle
@@ -192,6 +194,8 @@ pub struct State {
     pub ask_marked: bool = false
     /// Chart samples shown on the Performance page.
     pub span: u64 = 60u64
+    /// The first process row shown; only the rows on screen are drawn.
+    pub first_row: u64 = 0u64
     pub rules: Vec<Rule> = []
     /// Processes a rule has already been applied to, by PID and creation time.
     pub ruled: Map<u32, u64> = Map.new()
@@ -647,6 +651,21 @@ fn follow(mut s: State) needs { NetSys, MemSys, TaskSys } {
     }
 }
 
+/// Scrolls so that a selection made from the keyboard stays on screen. Twelve rows fit the
+/// smallest window.
+fn show_selected(mut s: State) {
+    let order = table(s)
+    for k in 0..order.len() {
+        if s.rows[order[k].index].pid != s.selected { continue }
+        if k < s.first_row {
+            s.first_row = k
+        } else if k >= s.first_row + 12u64 {
+            s.first_row = k - 11u64
+        }
+        return
+    }
+}
+
 fn find_users(mut s: State) needs { UseSys, MemSys } {
     let path = s.file_text.trim().replace("\"", "")
     s.file_users = []
@@ -674,7 +693,7 @@ fn start_job(mut s: State, install: bool, hardware_id: str) needs { ShellSys, st
     }
     let out = job_path()
     std.sys.Fs.write_atomic(out.clone(), "percent|0\nphase|Starting...\ndone|0") catch { std.sys.IoError { .. } => {} }
-    if !start_driver_job(program_folder(), out, install, hardware_id) {
+    if !start_driver_job(out, install, hardware_id) {
         s.notice = "The driver updater could not be started."
         return
     }
@@ -703,7 +722,7 @@ fn read_board(mut s: State) needs { ShellSys, std.sys.Fs } {
     if !s.board_started {
         s.board_started = true
         std.sys.Fs.write_atomic(out.clone(), "status|Starting the sensor reader...") catch { std.sys.IoError { .. } => {} }
-        if !start_sensors(program_folder(), out.clone()) { s.board_note = "The sensor reader could not be started." }
+        if !start_sensors(out.clone()) { s.board_note = "The sensor reader could not be started." }
     }
     let text = ""
     text = std.sys.Fs.read_text(out) catch { std.sys.IoError { .. } => ""
@@ -1250,6 +1269,16 @@ fn command(k: u64) -> Msg {
 
 pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, SvcSys, RegSys, PdhSys, IconSys, HwSys, DumpSys, PnpSys, UseSys, NetSys, std.sys.Fs } {
     match move msg {
+        .Wheel(dy) => {
+            // `dy` grows downwards. A notch moves three rows.
+            let len = table(s).len()
+            let last: u64 = if len > 1u64 { len - 1u64 } else { 0u64 }
+            if dy > 0.0 {
+                s.first_row = if s.first_row + 3u64 > last { last } else { s.first_row + 3u64 }
+            } else if dy < 0.0 {
+                s.first_row = if s.first_row > 3u64 { s.first_row - 3u64 } else { 0u64 }
+            }
+        }
         .Span(n) => s.span = n
         .RememberRule => {
             if row_of(s, s.selected) is .Some(i) {
@@ -1325,8 +1354,9 @@ pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, Svc
             s.device = device
             s.unit = unit
         }
-        .Search(q) => { s.query = move q; s.pending = .None }
+        .Search(q) => { s.query = move q; s.pending = .None; s.first_row = 0u64 }
         .Sort(key) => {
+            s.first_row = 0u64
             if s.sort == key {
                 s.descending = !s.descending
             } else {
@@ -1334,8 +1364,8 @@ pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, Svc
                 s.descending = key != .Name && key != .Pid
             }
         }
-        .Only(f) => s.filter = f
-        .SetView(mode) => s.mode = mode
+        .Only(f) => { s.filter = f; s.first_row = 0u64 }
+        .SetView(mode) => { s.mode = mode; s.first_row = 0u64 }
         .ToggleGroup(name) => toggle_group(mut s, move name)
         .ColumnsPanel => s.columns_open = !s.columns_open
         .ToggleColumn(c) => toggle_column(mut s, c)
@@ -1366,6 +1396,7 @@ pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, Svc
         }
         .Move(down) => {
             move_selection(mut s, down)
+            show_selected(mut s)
             if s.selected != 0u32 { s.detail = .Some(detail_of(s.selected)) }
         }
         .AskEnd => { if s.page == .Processes { ask_end(mut s, false) } }

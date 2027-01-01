@@ -33,14 +33,9 @@ pub fn parse_job(text: str) -> DriverJob {
     job
 }
 
-/// Starts drivers.ps1 without a window. It inherits this program's rights.
-pub fn start_driver_job(folder: str, out: str, install: bool, hardware_id: str) -> bool needs { ShellSys } {
-    let verb = wz("open")
-    let file = wz(expand_env("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+/// Starts the built-in copy of drivers.ps1 without a window. It inherits this program's rights.
+pub fn start_driver_job(out: str, install: bool, hardware_id: str) -> bool needs { ShellSys } {
     let mode = if install { "install" } else { "check" }
-    // Quotes and a trailing backslash would break out of the quoted argument.
-    let id = hardware_id.replace("\"", "")
-    let only = if id.is_empty() || id.ends_with("\\") { "" } else { " -HardwareId \"${id}\"" }
-    let args = wz("-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File \"${folder}drivers.ps1\" -Mode ${mode} -Out \"${out}\"${only}")
-    ShellSys.execute(0u64, verb.view_of(), file.view_of(), .Some(args.view_of()), .None, 0i32) > 32u64
+    let only = if hardware_id.is_empty() { "" } else { " -HardwareId ${ps_quote(hardware_id)}" }
+    run_script(DRIVERS_SCRIPT, "-Mode ${mode} -Out ${ps_quote(out)}${only}")
 }

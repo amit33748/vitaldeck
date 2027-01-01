@@ -250,3 +250,17 @@ test "board sensor lines are read" {
     assert none.is_empty()
     assert why == "Could not read"
 }
+
+test "the scripts built into the program match the .ps1 files" {
+    provide { std.sys.Host } {
+        let drivers = std.sys.Fs.read_text("drivers.ps1") catch { std.sys.IoError { .. } => ""
+            _ => "" }
+        let sensors = std.sys.Fs.read_text("sensors.ps1") catch { std.sys.IoError { .. } => ""
+            _ => "" }
+        assert drivers.replace("\r", "") == DRIVERS_SCRIPT
+        assert sensors.replace("\r", "") == SENSORS_SCRIPT
+    }
+    // Windows refuses a command line over 32767 characters.
+    assert encoded_command(DRIVERS_SCRIPT, "").len() < 30000u64
+    assert encoded_command(SENSORS_SCRIPT, "").len() < 30000u64
+}

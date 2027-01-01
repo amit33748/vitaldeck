@@ -1,0 +1,33 @@
+namespace taskman
+
+// Runs the built-in scripts. The text travels on the command line, so there is no script file that
+// another program could replace before it runs with this program's rights.
+
+/// A value as a PowerShell single-quoted string, where nothing is expanded.
+pub fn ps_quote(text: str) -> str {
+    let escaped = text.replace("'", "''")
+    "'${escaped}'"
+}
+
+/// The base64 of the UTF-16 text PowerShell's -EncodedCommand expects.
+pub fn encoded_command(script: str, arguments: str) -> str {
+    // The elevated PowerShell would otherwise load modules from the user's Documents folder.
+    let guard = r#"$env:PSModulePath = "$PSHOME\Modules""#
+    let full = "${guard}\n& {\n${script}\n} ${arguments}"
+    let units = std.sys.utf8_to_utf16_nul(full)
+    let bytes: Vec<u8> = []
+    for i in 0..(units.len() - 1u64) {
+        bytes.push((units[i] & 0xFFu16).to_u8())
+        bytes.push((units[i] >> 8u16).to_u8())
+    }
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+pub fn run_script(script: str, arguments: str) -> bool needs { ShellSys } {
+    let verb = wz("open")
+    let system = expand_env("%SystemRoot%\\System32")
+    let file = wz("${system}\\WindowsPowerShell\\v1.0\\powershell.exe")
+    let folder = wz(system)
+    let args = wz("-NoProfile -NonInteractive -WindowStyle Hidden -EncodedCommand ${encoded_command(script, arguments)}")
+    ShellSys.execute(0u64, verb.view_of(), file.view_of(), .Some(args.view_of()), .Some(folder.view_of()), 0i32) > 32u64
+}

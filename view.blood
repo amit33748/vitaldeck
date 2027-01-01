@@ -304,6 +304,8 @@ fn file_panel(mut v: ui.View<Msg>, s: State) {
 }
 
 pub fn draw(s: State, mut v: ui.View<Msg>) {
+    // A minimised window has no room: build nothing until it is back.
+    if v.width() < 200.0 || v.height() < 200.0 { return }
     let p = palette(s.dark)
     let root = v.style(ui.Style { bg: .Some(hex(p.bg)) })
     let main_area = v.style(ui.Style { pad: ui.Insets.all(14.0) })

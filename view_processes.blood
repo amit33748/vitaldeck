@@ -245,11 +245,24 @@ pub fn processes_page(mut v: ui.View<Msg>, s: State) {
                     sort_head(mut v, s, title, title, column_sort(cols[k].column), .Fixed(cols[k].width))
                 }
             }
-            v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+            // Only the rows on screen are built: drawing hundreds of hidden ones cost most of the CPU.
+            let fit = ((v.height() - 240.0) / (ROW_H + 1.0)).to_u64() + 1u64
+            let last: u64 = if order.len() > fit { order.len() - fit + 1u64 } else { 0u64 }
+            let first: u64 = if s.first_row > last { last } else { s.first_row }
+            v.col("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
                 if order.len() == 0u64 {
                     v.text("empty", "No process matches the search and filter.", empty)
                 }
-                for k in 0..order.len() { process_row(mut v, s, order[k], cols) }
+                for k in first..(first + fit) {
+                    if k >= order.len() { break }
+                    process_row(mut v, s, order[k], cols)
+                }
+            }
+            v.on_input { move e =>
+                match e.kind {
+                    .Wheel { dy, .. } => ui.Reply<Msg>.Send(.Wheel(dy))
+                    _ => .Pass
+                }
             }
         }
         if picked is .Some(i) {
