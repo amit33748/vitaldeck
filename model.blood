@@ -290,12 +290,6 @@ pub struct State {
     pub prev_idle: u64 = 0u64
     pub prev_tick: u64 = 0u64
     pub ticks: u64 = 0u64
-    pub counters: Counters = Counters {
-        query: 0u64, cores: 0u64, disk_idle: 0u64, disk_read: 0u64, disk_write: 0u64,
-        net_in: 0u64, net_out: 0u64, gpu: 0u64, gpu_memory: 0u64, gpu_shared: 0u64, thermal: 0u64,
-        disk_response: 0u64, net_speed: 0u64, cpu_speed: 0u64, standby: 0u64, standby_reserve: 0u64,
-        standby_core: 0u64, modified: 0u64,
-    }
 }
 
 pub fn percent(part: u64, whole: u64) -> f32 {
@@ -733,11 +727,27 @@ fn read_board(mut s: State) needs { ShellSys, std.sys.Fs } {
     s.board_note = note
 }
 
+/// Reads the processes now, on the window's thread, so an action's effect shows at once.
 fn refresh(mut s: State) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys, ShellSys, NetSys, std.sys.Fs } {
-    if s.admin { read_board(mut s) }
     absorb(mut s, take_sample())
+    settle(mut s)
+}
+
+/// Takes a reading made by the collecting thread.
+pub fn receive(mut s: State, move reading: Snapshot) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys, ShellSys, NetSys, std.sys.Fs } {
+    // One that began before the last refresh is older than what is on screen.
+    if reading.sample.uptime_ms <= s.prev_tick { return }
+    let Snapshot { sample, devices, volumes } = move reading
+    absorb(mut s, move sample)
+    absorb_devices(mut s, move devices)
+    s.volumes = move volumes
+    settle(mut s)
+}
+
+/// Fills in what follows from new figures.
+fn settle(mut s: State) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys, ShellSys, NetSys, std.sys.Fs } {
+    if s.admin { read_board(mut s) }
     enrich(mut s)
-    absorb_devices(mut s, read_devices(s.counters))
     gather_icons(mut s, 24u64)
     assign_icons(mut s)
     if s.uptime_ms >= s.next_scan {
@@ -751,18 +761,6 @@ fn refresh(mut s: State) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys
     read_thermals(mut s.cards)
     follow(mut s)
     resolve_theme(mut s)
-    let volumes: Vec<Volume> = []
-    for i in 0..s.disks.len() {
-        let name = s.disks[i].name.clone()
-        let bytes: [u8] = name
-        for k in 1..bytes.len() {
-            if bytes[k] != ':' { continue }
-            let letter = std.text.from_utf8_lossy(bytes[(k - 1u64)..(k + 1u64)])
-            let (total, free) = drive_space(letter.clone())
-            if total > 0u64 { volumes.push(Volume { letter, total, free }) }
-        }
-    }
-    s.volumes = move volumes
     s.detail = if s.selected != 0u32 { .Some(detail_of(s.selected)) } else { .None }
 }
 
@@ -781,7 +779,6 @@ pub fn start(mut s: State) needs { TaskSys, MemSys, ShellSys, RegSys, PdhSys, Ic
         s.icons.insert(art[i].path.clone(), 0u32)
         s.pixels.push(Pixels { path: art[i].path.clone(), rgba: art[i].rgba.clone() })
     }
-    s.counters = open_counters()
     s.cpu_name = reg_text(HKLM, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString")
     s.logical = ShellSys.processors(0xFFFFu16)
     s.admin = ShellSys.is_admin() != 0i32
@@ -1312,7 +1309,6 @@ pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, Svc
             s.detail = .Some(detail_of(pid))
         }
         .Tick => {
-            refresh(mut s)
             s.ticks += 1u64
             if !s.restarting.is_empty() || (s.page == .Services && s.ticks % 5u64 == 0u64) { s.services = list_services() }
             finish_restart(mut s)

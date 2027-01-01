@@ -84,7 +84,7 @@ fn upload_icons(mut r: ui.app.Runner<ui.app.Main, Msg>, mut state: State) needs 
 }
 
 pub fn main() -> u8 {
-    provide { MemSys, TaskSys, ShellSys, SvcSys, RegSys, PdhSys, IconSys, HwSys, DumpSys, PnpSys, UseSys, NetSys, std.sys.Host, ui.WindowHost } {
+    provide { MemSys, TaskSys, ShellSys, SvcSys, RegSys, PdhSys, IconSys, HwSys, DumpSys, PnpSys, UseSys, NetSys, std.sys.Host, std.tasks.PoolTasks, ui.WindowHost } {
         let state = State {}
         start(mut state)
         let r = ui.app.Runner.open<ui.app.Main, Msg>()
@@ -93,23 +93,34 @@ pub fn main() -> u8 {
         r.font(FACE_UI, "${fonts}Regular.ttf")
         r.font(FACE_UI_SEMI, "${fonts}SemiBold.ttf", 2u8)
         r.font(FACE_UI_BOLD, "${fonts}Bold.ttf", 3u8)
-        let floating = false
-        let dressed = false
-        while r.next(
-            mut state,
-            { s, mut sh => shell(s, mut sh) },
-            { _id, s, mut v => draw(s, mut v) },
-            { mut s, move msg, mut _cmds => apply(mut s, move msg) },
-        ) {
-            if state.quit { r.request_quit() }
-            if !dressed { dressed = set_window_icon() }
-            upload_icons(mut r, mut state)
-            if state.on_top != floating {
-                floating = state.on_top
-                let level: ui.WindowLevel = if floating { .Floating } else { .Normal }
-                let _ = r.with_window(ui.app.MAIN, { mut w => let _ = w.set_window_level(level) })
+        let feed = Feed.new()
+        scope {
+            let collector = fork { collect(feed) }
+            let floating = false
+            let dressed = false
+            while r.next(
+                mut state,
+                { s, mut sh => shell(s, mut sh) },
+                { _id, s, mut v => draw(s, mut v) },
+                { mut s, move msg, mut _cmds =>
+                    if msg is .Tick {
+                        if feed.take() is .Some(reading) { receive(mut s, move reading) }
+                    }
+                    apply(mut s, move msg) },
+            ) {
+                if state.quit { r.request_quit() }
+                if !dressed { dressed = set_window_icon() }
+                upload_icons(mut r, mut state)
+                if state.on_top != floating {
+                    floating = state.on_top
+                    let level: ui.WindowLevel = if floating { .Floating } else { .Normal }
+                    let _ = r.with_window(ui.app.MAIN, { mut w => let _ = w.set_window_level(level) })
+                }
             }
+            feed.stop.store(true, .Release)
+            let _ = std.tasks.Task.join(move collector)
         }
+        feed.close()
         if r.open_error_count() > 0u64 { 2u8 } else { 0u8 }
     }
 }

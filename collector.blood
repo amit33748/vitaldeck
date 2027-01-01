@@ -1,0 +1,69 @@
+namespace taskman
+
+// The slow reads run on a thread of their own, so the window never waits for Windows to answer.
+
+pub struct Snapshot {
+    pub sample: Sample
+    pub devices: Devices
+    pub volumes: Vec<Volume>
+}
+
+/// What the window and the collecting thread share.
+pub struct Feed {
+    pub latest: std.sync.Mutex<Option<Snapshot>>
+    /// The window has used the last reading and wants the next.
+    pub wanted: std.sync.Atomic<bool>
+    pub stop: std.sync.Atomic<bool>
+}
+
+pub fn Feed.new() -> Feed {
+    Feed {
+        latest: std.sync.Mutex.new(Option<Snapshot>.None),
+        wanted: std.sync.Atomic.new(true),
+        stop: std.sync.Atomic.new(false),
+    }
+}
+
+pub fn Feed.close(move feed: Feed) {
+    let Feed { latest, wanted: _, stop: _ } = move feed
+    let _ = std.sync.Mutex.into_inner(move latest)
+}
+
+/// Takes the newest reading, if one is ready, and asks for another.
+pub fn Feed.take(feed: Feed) -> Option<Snapshot> {
+    let got = feed.latest.with { mut slot => std.mem.replace(mut slot, Option<Snapshot>.None) }
+    feed.wanted.store(true, .Release)
+    got
+}
+
+/// Size and free space of each drive letter named by the disk counters, such as "0 C: D:".
+fn volumes_of(devices: Devices) -> Vec<Volume> needs { HwSys } {
+    let volumes: Vec<Volume> = []
+    for i in 0..devices.disk_idle.len() {
+        let name = devices.disk_idle[i].name.clone()
+        let bytes: [u8] = name
+        for k in 1..bytes.len() {
+            if bytes[k] != ':' { continue }
+            let letter = std.text.from_utf8_lossy(bytes[(k - 1u64)..(k + 1u64)])
+            let (total, free) = drive_space(letter.clone())
+            if total > 0u64 { volumes.push(Volume { letter, total, free }) }
+        }
+    }
+    volumes
+}
+
+/// Runs until `stop` is set, reading once each time the window asks.
+pub fn collect(feed: Feed) needs { TaskSys, MemSys, PdhSys, HwSys, std.sys.Clock } {
+    let counters = open_counters()
+    while !feed.stop.load(.Acquire) {
+        if feed.wanted.load(.Acquire) {
+            feed.wanted.store(false, .Release)
+            let sample = take_sample()
+            let devices = read_devices(counters)
+            let volumes = volumes_of(devices)
+            let reading = Option<Snapshot>.Some(Snapshot { sample, devices, volumes })
+            feed.latest.with { mut slot => slot = move reading }
+        }
+        std.time.sleep(std.time.millis(50))
+    }
+}
