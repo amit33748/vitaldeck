@@ -1,78 +1,105 @@
-# Vitaldeck
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/banner-dark.svg">
+  <img src="assets/banner-light.svg" alt="Vitaldeck, a task manager for Windows with devices, drivers and temperatures" width="100%">
+</picture>
 
-A Windows task manager written in [Blood](https://github.com/anomalyco/blood), with light and dark themes.
+Vitaldeck puts Task Manager and Device Manager in one window, with temperatures beside them. It is a native
+app written in [Blood](https://github.com/anomalyco/blood), in warm light and dark themes, tested on Windows 11.
 
-## Run
+[Build it](#build) · [What it does](#what-it-does) · [Administrator rights](#administrator-rights) · [Limits](#limits)
 
-Double-click `Vitaldeck.exe`. Keep the `fonts` folder beside it. Before running it as administrator,
-put it where ordinary programs cannot write, such as a folder under Program Files.
+## What it does
+
+| Page | You can |
+|---|---|
+| **Processes** | Search, sort and filter. See CPU, memory, disk, GPU and a CPU trend for each. Switch between list, grouped and tree. End, suspend, set priority or affinity, or write a dump file. Find who is using a file. |
+| **Performance** | Watch every logical processor, memory, each disk, network adapter and graphics card, and temperatures. |
+| **Devices** | Browse by class with problem devices first. Disable, enable, uninstall, roll back, install from an `.inf`, and get driver updates from Windows Update. |
+| **Startup apps** | Turn startup entries on and off. |
+| **Services** | Start, stop and restart. |
+| **App history** and **Users** | See totals for each program and each account. |
+
+Also: a command palette, run a new task, CSV export, always on top, and remembered priorities.
+
+Critical Windows processes cannot be ended from Vitaldeck.
 
 ## Build
 
-Needs Blood, LLVM and the MSVC Build Tools with a Windows SDK.
+There is no download yet, so build it from source. You need
+[Blood](https://github.com/anomalyco/blood), LLVM, and the MSVC Build Tools with a Windows SDK.
+
+```powershell
+git clone https://github.com/amit33748/vitaldeck.git
+cd vitaldeck
+powershell -ExecutionPolicy RemoteSigned -File build.ps1
+.\Vitaldeck.exe
+```
+
+Keep the `fonts` folder beside `Vitaldeck.exe`.
+
+## Keys
+
+| Key | Does |
+|---|---|
+| <kbd>Ctrl</kbd> + <kbd>K</kbd> | Open the commands |
+| <kbd>↑</kbd> <kbd>↓</kbd> | Move the selection |
+| <kbd>Delete</kbd> | End the selected task (asks first) |
+| <kbd>Esc</kbd> | Cancel |
+
+The process list scrolls with the mouse wheel and has no scrollbar.
+
+## Administrator rights
+
+Vitaldeck runs as a standard user. Administrator rights are needed to start and stop services, change
+startup entries for all users, change devices and drivers, read CPU temperatures, and count network use
+per process.
+
+Before running it as administrator, put it where ordinary programs cannot write, such as a folder under
+Program Files.
+
+> [!WARNING]
+> This is an early project. The administrator features, including installing, disabling and uninstalling
+> drivers, have not been tested. Make a restore point before using them.
+
+## Limits
+
+- CPU temperatures come from the board controller (IPMI), which many home PCs do not have.
+- Network use per process counts IPv4 TCP only.
+- Affinity covers one processor group, up to 64 processors.
+- App history totals the programs running now, not Windows' long-term history.
+- Driver updates come only from Windows Update. A vendor's site may have a newer one.
+- Device Manager's resources, events, power and port settings tabs are not here.
+- Icons, window titles, temperatures and the service and device lists are read on the window's thread.
+- You cannot sign users out.
+
+## For contributors
 
 ```powershell
 blood check
 blood test
-powershell -ExecutionPolicy RemoteSigned -File build.ps1
 ```
 
-`build.ps1` compiles and then stores `assets\app.ico` in the program file. `assets\make_icon.py` draws the icon.
+The tests read the real machine, and one starts a `ping.exe` to act on. Close Vitaldeck before rebuilding.
 
 `drivers.ps1` and `sensors.ps1` are built into the program, so no script file is read when it runs. After
-changing one, run `build.ps1` (or `make_scripts.ps1`) to regenerate `scripts.blood`.
+changing one, run `build.ps1` to regenerate `scripts.blood`. Design notes are in [DESIGN.md](DESIGN.md).
 
-Close a running `Vitaldeck.exe` before rebuilding. The tests read the real machine, and one of them
-starts a `ping.exe` to act on.
-
-## Pages
-
-- **Processes**: icons, search, sort, filter (all, apps, background), CPU, memory, disk and GPU per process.
-  List, grouped or tree view, columns you can show, move and resize, several at once, CPU trend per row,
-  a "Leak?" hint, and "Who uses a file?". The side panel ends a process or its tree, suspends it, sets
-  priority (and remembers it), efficiency mode and processor affinity, opens its file or properties, and
-  writes a dump file. Critical Windows processes are refused. Also: run a new task, export to CSV.
-- **Devices**: every device by class with problems first, driver details, disable, enable, uninstall, roll
-  back, install from an `.inf`, and driver updates from Windows Update with progress.
-- **Performance**: CPU (with every logical processor), memory, each disk, each network adapter, each
-  graphics card, and temperatures.
-- **App history**, **Startup apps**, **Users**, **Services**.
-- **Settings**: theme (Windows setting, light or dark), always on top, update speed.
-
-Performance charts show the last 60, 600 or 3600 samples, labelled with the time that covers at the
-current speed. Settings, view, columns and
-remembered priorities are kept in `%LOCALAPPDATA%\taskman-settings.txt`.
-
-Keys: Up / Down to select, Delete to end a task, Esc to cancel, Ctrl+K for commands.
-
-## Limits
-
-- Starting and stopping services, and changing startup entries for all users, need administrator rights.
-- App history totals the programs running now. Windows' long-term history is not read.
-- CPU temperatures come from the board controller (IPMI) and need the app to run as administrator.
-  A built-in PowerShell script reads them.
-- Affinity covers one processor group (up to 64 processors).
-- Network use per process counts IPv4 TCP only (no UDP) and needs administrator rights.
-- Processes, performance counters and drive sizes are read on a second thread. Icons, window titles,
-  temperatures and the lists of services and devices are still read on the window's thread.
-- Driver updates come only from Windows Update; a vendor's site may have a newer one.
-- Device Manager's resources, events, power and port settings tabs are not here.
-- No signing users out.
-
-## Files
-
-| File | Holds |
-|------|-------|
-| `win.blood` | Native memory and wide-string helpers |
-| `sys.blood` | Processes and actions on them |
-| `perf.blood`, `hardware.blood` | Performance counters, hardware facts, GPU temperature |
-| `services.blood`, `startup.blood`, `shell.blood` | Services, startup entries and registry, shell actions |
-| `icons.blood`, `dump.blood` | Program icons, dump files |
-| `devices.blood`, `pnp.blood`, `drivers.blood` | Disk and network details, devices, driver updates |
-| `table.blood`, `prefs.blood`, `watch.blood` | Views and columns, saved settings, file users, leak hints, traffic |
-| `model.blood`, `collector.blood` | State and logic, the reading thread |
-| `powershell.blood`, `scripts.blood` | Running the built-in scripts (`scripts.blood` is generated) |
-| `view*.blood` | Drawing |
+| Files | Hold |
+|---|---|
 | `main.blood` | Window, fonts, timers |
+| `model.blood`, `collector.blood` | State and logic, the reading thread |
+| `view*.blood` | Drawing |
+| `win.blood`, `sys.blood` | Native memory, processes |
+| `perf.blood`, `hardware.blood`, `sensors.blood` | Counters, hardware facts, temperatures |
+| `services.blood`, `startup.blood`, `shell.blood` | Services, startup entries, shell actions |
+| `devices.blood`, `pnp.blood`, `drivers.blood` | Disk and network details, devices, driver updates |
+| `table.blood`, `prefs.blood`, `watch.blood` | Columns, saved settings, file users and traffic |
+| `icons.blood`, `nav_icons.blood`, `dump.blood` | Icons, dump files |
+| `powershell.blood`, `scripts.blood` | The built-in scripts (`scripts.blood` is generated) |
 
-Cal Sans Text UI is used under the SIL Open Font License (`fonts/OFL.txt`). Design notes are in `DESIGN.md`.
+Settings are kept in `%LOCALAPPDATA%\taskman-settings.txt`.
+
+## License
+
+No license has been chosen yet, so the code is not licensed for reuse. Cal Sans Text UI is used under the
+[SIL Open Font License](fonts/OFL.txt).
