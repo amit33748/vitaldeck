@@ -1,0 +1,252 @@
+namespace taskman
+
+fn proc_at(pid: u32, move name: str, cpu_time: u64, memory: u64) -> Proc {
+    Proc {
+        pid, parent: 0u32, session: 1u32, name, threads: 2u32, handles: 3u32, base_priority: 8u32,
+        cpu_time, created: 7u64, memory, peak_memory: memory, commit: memory, io_bytes: 0u64,
+        suspended: false,
+    }
+}
+
+fn sample_with(move procs: Vec<Proc>, idle: u64, kernel: u64, uptime_ms: u64) -> Sample {
+    Sample {
+        procs, idle, kernel, user: 0u64, mem_total: 1000u64, mem_avail: 250u64, commit_limit: 2000u64,
+        commit_used: 500u64, cached: 0u64, paged_pool: 0u64, nonpaged_pool: 0u64, handles: 9u32,
+        uptime_ms,
+    }
+}
+
+fn two_samples() -> State {
+    let s = State {}
+    absorb(mut s, sample_with([proc_at(4u32, "System", 100u64, 10u64), proc_at(8u32, "chrome.exe", 100u64, 500u64)], 100u64, 1000u64, 1000u64))
+    let busy = proc_at(8u32, "chrome.exe", 350u64, 500u64)
+    busy.io_bytes = 4096u64
+    absorb(mut s, sample_with([proc_at(4u32, "System", 100u64, 10u64), busy], 600u64, 2000u64, 3000u64))
+    s
+}
+
+test "cpu and disk are rates over the interval" {
+    let s = two_samples()
+    assert s.cpu == 50.0
+    assert s.rows[1].cpu == 25.0
+    assert s.rows[1].disk == 2048u64
+    assert s.mem_used == 750u64
+    assert s.cpu_history.len() == 1u64
+}
+
+test "a reused pid starts at zero cpu" {
+    let s = two_samples()
+    let fresh = proc_at(8u32, "other.exe", 900u64, 1u64)
+    fresh.created = 99u64
+    absorb(mut s, sample_with([fresh], 700u64, 3000u64, 4000u64))
+    assert s.rows[0].cpu == 0.0
+}
+
+test "history keeps the last hour of points" {
+    let s = two_samples()
+    for i in 0..(HISTORY + 20u64) {
+        absorb(mut s, sample_with([], 600u64 + i, 2100u64 + i * 100u64, 4000u64 + i * 1000u64))
+    }
+    assert s.cpu_history.len() == HISTORY
+}
+
+test "a steady climb in memory is flagged and a sawtooth is not" {
+    let mb: u64 = 1048576u64
+    let climbing: Vec<u64> = []
+    let jumpy: Vec<u64> = []
+    for i in 0..30u64 {
+        climbing.push(200u64 * mb + i * 10u64 * mb)
+        jumpy.push(200u64 * mb + (i % 2u64) * 300u64 * mb)
+    }
+    assert !leak_hint(climbing.view_of(), 100u32).is_empty()
+    assert leak_hint(jumpy.view_of(), 100u32).is_empty()
+}
+
+test "search, filter and sort decide what is shown" {
+    let s = two_samples()
+    assert s.rows[visible(s)[0]].name == "chrome.exe"
+    s.query = "SYS"
+    assert visible(s).len() == 1u64
+    s.query = "8"
+    assert s.rows[visible(s)[0]].pid == 8u32
+    s.query = ""
+    s.rows[0].title = "A window"
+    s.filter = .Apps
+    assert visible(s).len() == 1u64
+    s.filter = .Background
+    assert s.rows[visible(s)[0]].pid == 8u32
+}
+
+test "a process tree follows younger children only" {
+    let s = two_samples()
+    s.rows[1].parent = 4u32
+    assert tree_of(s, 4u32).len() == 1u64
+    s.rows[1].created = 8u64
+    assert tree_of(s, 4u32).len() == 2u64
+}
+
+test "usage totals group by program" {
+    let s = two_samples()
+    s.rows[0].name = "chrome.exe"
+    let usage = totals(s, false)
+    assert usage.len() == 1u64
+    assert usage[0].count == 2u64
+    assert usage[0].memory == 510u64
+}
+
+test "a typed command splits into program and arguments" {
+    let (program, args) = split_command("\"C:\\Program Files\\a.exe\" -x 1")
+    assert program == "C:\\Program Files\\a.exe"
+    assert args == "-x 1"
+    let (bare, none) = split_command("  notepad ")
+    assert bare == "notepad"
+    assert none == ""
+}
+
+test "numbers read the way people expect" {
+    assert one_decimal(12.34) == "12.3"
+    assert bytes_text(1073741824u64) == "1.0 GB"
+    assert bytes_text(5242880u64) == "5.0 MB"
+    assert cpu_time_text(37_230_000_000u64) == "1:02:03"
+    assert uptime_text(90061000u64) == "1d 1h 1m"
+}
+
+test "two graphics cards are measured apart" {
+    let s = State {}
+    for luid in ["luid_0x00000000_0x0000AAAA", "luid_0x00000000_0x0000BBBB"] {
+        s.cards.push(GpuCard { handle: 1u32, name: "card", celsius: 0.0, fan_rpm: 0u32, luid: luid.clone(), memory_total: 100u64 })
+    }
+    let d = no_devices()
+    d.gpu.push(Reading { name: "pid_7_luid_0x00000000_0x0000AAAA_phys_0_eng_0_engtype_3D", value: 40.0 })
+    d.gpu.push(Reading { name: "pid_7_luid_0x00000000_0x0000BBBB_phys_0_eng_0_engtype_3D", value: 5.0 })
+    d.gpu_memory.push(Reading { name: "luid_0x00000000_0x0000BBBB_phys_0", value: 64.0 })
+    absorb_devices(mut s, move d)
+    assert s.cards[0u64].usage == 40.0
+    assert s.cards[1u64].usage == 5.0
+    assert s.cards[0u64].memory == 0u64
+    assert s.cards[1u64].memory == 64u64
+    assert s.gpu == 40.0
+}
+
+fn no_devices() -> Devices {
+    Devices {
+        cores: [], disk_idle: [], disk_read: [], disk_write: [], net_in: [], net_out: [], gpu: [],
+        gpu_memory: [], gpu_shared: [], thermal: [], disk_response: [], net_speed: [], cpu_speed: [],
+        standby: [], standby_reserve: [], standby_core: [], modified: [],
+    }
+}
+
+test "a service's group is read from its command line" {
+    assert group_of("C:\\WINDOWS\\system32\\svchost.exe -k netsvcs -p") == "netsvcs"
+    assert group_of("C:\\WINDOWS\\system32\\svchost.exe -k LocalService") == "LocalService"
+    assert group_of("C:\\Program Files\\a.exe") == ""
+}
+
+test "services sort by the chosen column, both ways" {
+    let s = State {}
+    s.services.push(ServiceRow { name: "beta", title: "B", state: 1u32, pid: 0u32, group: "" })
+    s.services.push(ServiceRow { name: "Alpha", title: "A", state: 4u32, pid: 9u32, group: "netsvcs" })
+    assert service_order(s)[0] == 1u64
+    s.service_sort = .Pid
+    assert service_order(s)[0] == 0u64
+    s.service_descending = true
+    assert service_order(s)[0] == 1u64
+    s.query = "net"
+    assert service_order(s).len() == 1u64
+}
+
+fn device_named(move name: str, move class_name: str, problem: u32) -> PnpDevice {
+    PnpDevice {
+        id: name.clone(), name, class_name, maker: "", location: "", hardware_id: "", service: "", provider: "",
+        version: "", date: "", inf: "", problem, present: true, can_disable: false,
+    }
+}
+
+test "devices group by class and a class with a problem opens itself" {
+    let s = State {}
+    s.devices.push(device_named("Zed mouse", "Mice", 0u32))
+    s.devices.push(device_named("Card", "Display adapters", 43u32))
+    s.devices.push(device_named("Alpha mouse", "Mice", 0u32))
+    let groups = device_groups(s)
+    assert groups.len() == 2u64
+    assert groups[0].name == "Display adapters"
+    assert groups[1].members[0] == 2u64
+    assert class_open(s, groups[0])
+    assert !class_open(s, groups[1])
+    assert problem_text(22u32, true) == "Disabled (code 22)"
+    assert problem_text(0u32, false) == "Not connected"
+    // A device Windows needs is offered neither switch-off nor removal.
+    assert !removable(s.devices[0])
+    assert removable(s.devices[1])
+}
+
+fn task(pid: u32, parent: u32, move name: str, memory: u64) -> Row {
+    Row {
+        pid, parent, session: 1u32, name, title: "", user: "", threads: 1u32, handles: 0u32, base_priority: 8u32,
+        cpu: 0.0, gpu: 0.0, memory, peak_memory: 0u64, commit: 0u64, disk: 0u64, io_total: 0u64, cpu_time: 0u64,
+        created: pid.to_u64(), suspended: false, path: "", icon: ui.ImageId.none(),
+    }
+}
+
+test "the table groups by program, nests by parent and keeps chosen columns" {
+    let s = State {}
+    s.sort = .Memory
+    s.rows.push(task(10u32, 0u32, "shell.exe", 5u64))
+    s.rows.push(task(11u32, 10u32, "web.exe", 10u64))
+    s.rows.push(task(12u32, 11u32, "web.exe", 30u64))
+
+    s.mode = .Grouped
+    let groups = table(s)
+    assert groups.len() == 2u64
+    assert groups[0].count == 2u64 && groups[0].memory == 40u64
+    toggle_group(mut s, "web.exe")
+    assert table(s).len() == 4u64
+
+    s.mode = .Tree
+    let nested = table(s)
+    assert nested.len() == 3u64
+    assert nested[0].depth == 0u32 && nested[1].depth == 1u32 && nested[2].depth == 2u32
+
+    toggle_column(mut s, .Gpu)
+    move_column_left(mut s, .Memory)
+    resize_column(mut s, .Pid, false)
+    resize_column(mut s, .Pid, false)
+    let cols = columns(s)
+    assert cols[1].column == .Memory && !cols[4].shown && cols[0].width == 48.0
+
+    toggle_mark(mut s, 11u32)
+    toggle_mark(mut s, 12u32)
+    toggle_mark(mut s, 11u32)
+    assert s.marked.len() == 1u64 && is_marked(s, 12u32)
+}
+
+test "driver job progress lines are read" {
+    let job = parse_job("percent|140\nphase|Downloading Display driver\ndone|0\nitem|Downloading|Display | driver\nitem|Found|Audio driver")
+    assert job.percent == 100u32
+    assert job.phase == "Downloading Display driver"
+    assert !job.done
+    assert job.items.len() == 2u64
+    assert job.items[1].name == "Audio driver"
+    assert parse_job("done|1").done
+}
+
+test "icons are drawn, and command lines and icon paths are split" {
+    let all = nav_icons()
+    assert all.len() == 8u64
+    for i in 0..all.len() { assert all[i].rgba.len() == ICON_SIDE * ICON_SIDE * 4u64 }
+    assert program_of("\"C:\\a b\\x.exe\" -q") == "C:\\a b\\x.exe"
+    assert program_of("C:\\a b\\x.exe /tray") == "C:\\a b\\x.exe"
+    let (file, index) = icon_source("%SystemRoot%\\system32\\setupapi.dll,-27")
+    assert file == "%SystemRoot%\\system32\\setupapi.dll" && index == 0i32 - 27i32
+}
+
+test "board sensor lines are read" {
+    let (readings, note) = parse_sensors("temp|CPU0_TEMP|540\ntemp|CPU1 margin|-400\ntemp|Inlet|245")
+    assert readings.len() == 3u64
+    assert readings[0].celsius == 54.0
+    assert cpu_celsius(readings.view_of()) == 54.0
+    assert note.is_empty()
+    let (none, why) = parse_sensors("status|Could not read")
+    assert none.is_empty()
+    assert why == "Could not read"
+}

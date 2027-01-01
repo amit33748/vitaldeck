@@ -1,0 +1,1572 @@
+namespace taskman
+
+// App state, message handling and formatting. Nothing here draws.
+
+/// Samples kept: an hour at the usual speed.
+pub const HISTORY: u64 = 3600u64
+
+@derive(Copy, Eq)
+pub enum Page { Processes, Performance, History, Startup, Users, Services, Devices, Settings }
+
+/// A change to a device waiting for the user's yes.
+@derive(Copy, Eq)
+pub enum DeviceAction { Disable, Uninstall, RollBack }
+
+@derive(Copy, Eq)
+pub enum ThemeChoice { System, Light, Dark }
+
+@derive(Copy, Eq)
+pub enum Device { Cpu, Memory, Disk, Network, Gpu, Thermal }
+
+@derive(Copy, Eq)
+pub enum SortKey { Name, Pid, Cpu, Memory, Disk, Gpu, Threads, Network }
+
+@derive(Copy, Eq)
+pub enum Filter { All, Apps, Background }
+
+@derive(Copy, Eq)
+pub enum Speed { High, Normal, Low, Paused }
+
+@derive(Copy, Eq)
+pub enum ServiceSort { Name, Description, Pid, Status, Group }
+
+pub enum Msg {
+    Tick
+    Open(Page)
+    Show(Device, u64)
+    Search(str)
+    Sort(SortKey)
+    Only(Filter)
+    Select(u32)
+    Move(bool)
+    AskEnd
+    AskTree
+    Cancel
+    ConfirmEnd
+    SetSpeed(Speed)
+    Suspend(bool)
+    Priority(u32)
+    Efficiency(bool)
+    ToggleCore(u64)
+    OpenFile
+    Properties
+    SearchOnline
+    RunToggle
+    RunText(str)
+    RunElevated
+    RunGo
+    Export
+    Elevate
+    Refresh
+    PickService(str)
+    Service(bool)
+    RestartService
+    SortServices(ServiceSort)
+    PickDevice(str)
+    ToggleClass(str)
+    ShowHidden
+    ProblemsOnly
+    ScanHardware
+    EnableDevice
+    AskDevice(DeviceAction)
+    ConfirmDevice
+    InfText(str)
+    InstallInf
+    WindowsUpdate
+    Startup(u64)
+    Theme(ThemeChoice)
+    OnTop
+    Dump
+    OpenServices
+    SetView(ViewMode)
+    ToggleGroup(str)
+    ColumnsPanel
+    ToggleColumn(Column)
+    ColumnLeft(Column)
+    ColumnWidth(Column, bool)
+    MultiSelect
+    AskMarked
+    CheckDrivers
+    /// A hardware id to update one device, or "" for every device.
+    AskUpdate(str)
+    ConfirmUpdate
+    CloseUpdates
+    JobTick
+    Span(u64)
+    RememberRule
+    PaletteToggle
+    PaletteText(str)
+    /// A command chosen in the palette, by its place in the command list.
+    RunCommand(u64)
+    FileToggle
+    FileText(str)
+    FindUsers
+    ShowProcess(u32)
+}
+
+pub struct Row {
+    pub pid: u32
+    pub parent: u32
+    pub session: u32
+    pub name: str
+    /// Title of the process's visible window; empty for background processes.
+    pub title: str
+    pub user: str
+    pub threads: u32
+    pub handles: u32
+    pub base_priority: u32
+    /// Percent of all logical processors over the last interval.
+    pub cpu: f32
+    pub gpu: f32
+    pub memory: u64
+    pub peak_memory: u64
+    pub commit: u64
+    /// Bytes read and written per second.
+    pub disk: u64
+    pub io_total: u64
+    pub cpu_time: u64
+    pub created: u64
+    pub suspended: bool
+    pub path: str
+    pub icon: ui.ImageId
+    /// TCP bytes per second; only counted as administrator.
+    pub net: u64 = 0u64
+    pub cpu_trail: Vec<f32> = []
+    pub mem_trail: Vec<u64> = []
+}
+
+pub struct Volume {
+    pub letter: str
+    pub total: u64
+    pub free: u64
+}
+
+/// An icon read from disk, waiting to be uploaded to the window.
+pub struct Pixels {
+    pub path: str
+    pub rgba: Vec<u8>
+}
+
+/// The process a pending "End task" refers to, fixed at the moment of asking.
+@derive(Copy)
+pub struct Target {
+    pub pid: u32
+    pub created: u64
+    pub tree: bool
+}
+
+/// A named value over the last minute: a disk, a network adapter or a GPU engine.
+pub struct Series {
+    pub name: str
+    pub now: f32
+    pub other: f32
+    pub values: Vec<f32>
+    /// Disk: average response in ms. Network: link speed in bits per second.
+    pub extra: f32
+}
+
+pub struct State {
+    pub page: Page = .Processes
+    pub device: Device = .Cpu
+    /// Which disk, adapter or card is shown.
+    pub unit: u64 = 0u64
+    pub query: str = ""
+    pub sort: SortKey = .Cpu
+    pub descending: bool = true
+    pub filter: Filter = .All
+    /// 0 means nothing is selected (PID 0 is never listed).
+    pub selected: u32 = 0u32
+    pub detail: Option<Detail> = .None
+    pub pending: Option<Target> = .None
+    pub speed: Speed = .Normal
+    pub notice: str = ""
+    pub rows: Vec<Row> = []
+    pub mode: ViewMode = .List
+    /// Programs opened in the grouped layout.
+    pub open_groups: Vec<str> = []
+    /// Empty until the columns are changed.
+    pub columns: Vec<ColumnSpec> = []
+    pub columns_open: bool = false
+    pub multi: bool = false
+    pub marked: Vec<Target> = []
+    pub ask_marked: bool = false
+    /// Chart samples shown on the Performance page.
+    pub span: u64 = 60u64
+    pub rules: Vec<Rule> = []
+    /// Processes a rule has already been applied to, by PID and creation time.
+    pub ruled: Map<u32, u64> = Map.new()
+    /// The settings text last written, so the file is only rewritten on a change.
+    pub saved: str = ""
+    pub palette_open: bool = false
+    pub palette_text: str = ""
+    pub file_open: bool = false
+    pub file_text: str = ""
+    pub file_users: Vec<u32> = []
+    pub file_note: str = ""
+    pub flows: Map<str, u64> = Map.new()
+    pub flow_tick: u64 = 0u64
+    pub trail_tick: u64 = 0u64
+
+    pub theme: ThemeChoice = .System
+    pub dark: bool = true
+    pub on_top: bool = false
+    pub pixels: Vec<Pixels> = []
+    pub icons: Map<str, u32> = Map.new()
+
+    pub cpu_info: CpuInfo = CpuInfo { sockets: 0u32, cores: 0u32, l1: 0u64, l2: 0u64, l3: 0u64, base_mhz: 0u32 }
+    pub mem_info: MemInfo = MemInfo { installed: 0u64, slots_total: 0u32, slots_used: 0u32, speed_mts: 0u32, form: "" }
+    pub cards: Vec<GpuCard> = []
+    pub zones: Vec<Series> = []
+    /// Readings from the board controller, and what the reader says when it has none.
+    pub board: Vec<BoardTemp> = []
+    pub board_note: str = ""
+    pub board_started: bool = false
+    pub cpu_mhz: u32 = 0u32
+    pub standby: u64 = 0u64
+    pub modified: u64 = 0u64
+
+    pub volumes: Vec<Volume> = []
+    pub disk_info: Vec<DiskInfo> = []
+    pub net_info: Vec<NetInfo> = []
+
+    pub next_scan: u64 = 0u64
+
+    /// Set when this window should close, because an administrator copy has taken over.
+    pub quit: bool = false
+
+    pub run_open: bool = false
+    pub run_text: str = ""
+    pub run_elevated: bool = false
+
+    pub services: Vec<ServiceRow> = []
+    pub service: str = ""
+    pub devices: Vec<PnpDevice> = []
+    /// Instance id of the selected device.
+    pub device_id: str = ""
+    pub open_classes: Vec<str> = []
+    pub hidden_devices: bool = false
+    pub problems_only: bool = false
+    pub device_ask: Option<DeviceAction> = .None
+    pub inf_path: str = ""
+    pub job: DriverJob = DriverJob {}
+    pub job_running: bool = false
+    pub job_shown: bool = false
+    /// The hardware id waiting for a yes before installing; "" means every device.
+    pub update_ask: Option<str> = .None
+    pub service_sort: ServiceSort = .Name
+    pub service_descending: bool = false
+    /// The service waiting to stop before it is started again.
+    pub restarting: str = ""
+    pub restart_deadline: u64 = 0u64
+    pub startup: Vec<StartupRow> = []
+
+    pub cpu_name: str = ""
+    pub logical: u32 = 0u32
+    pub admin: bool = false
+
+    pub cpu: f32 = 0.0
+    pub cpu_history: Vec<f32> = []
+    pub mem_history: Vec<f32> = []
+    pub cores: Vec<f32> = []
+    pub disks: Vec<Series> = []
+    pub nets: Vec<Series> = []
+    pub gpu: f32 = 0.0
+
+    pub mem_total: u64 = 0u64
+    pub mem_used: u64 = 0u64
+    pub commit_limit: u64 = 0u64
+    pub commit_used: u64 = 0u64
+    pub cached: u64 = 0u64
+    pub paged_pool: u64 = 0u64
+    pub nonpaged_pool: u64 = 0u64
+    pub handles: u32 = 0u32
+    pub threads: u64 = 0u64
+    pub uptime_ms: u64 = 0u64
+    pub prev_total: u64 = 0u64
+    pub prev_idle: u64 = 0u64
+    pub prev_tick: u64 = 0u64
+    pub ticks: u64 = 0u64
+    pub counters: Counters = Counters {
+        query: 0u64, cores: 0u64, disk_idle: 0u64, disk_read: 0u64, disk_write: 0u64,
+        net_in: 0u64, net_out: 0u64, gpu: 0u64, gpu_memory: 0u64, gpu_shared: 0u64, thermal: 0u64,
+        disk_response: 0u64, net_speed: 0u64, cpu_speed: 0u64, standby: 0u64, standby_reserve: 0u64,
+        standby_core: 0u64, modified: 0u64,
+    }
+}
+
+pub fn percent(part: u64, whole: u64) -> f32 {
+    if whole == 0u64 { return 0.0 }
+    let p = (part.to_f64() / whole.to_f64() * 100.0).to_f32()
+    if p > 100.0 { 100.0 } else { p }
+}
+
+fn pushed(h: Vec<f32>, value: f32) -> Vec<f32> {
+    let next: Vec<f32> = []
+    let skip: u64 = if h.len() >= HISTORY { h.len() - HISTORY + 1u64 } else { 0u64 }
+    for i in skip..h.len() { next.push(h[i]) }
+    next.push(value)
+    next
+}
+
+/// Folds a new process sample into the state. CPU figures need two samples, so the first reads 0.
+/// `user` and `title` are filled separately by `enrich`.
+pub fn absorb(mut s: State, move sample: Sample) {
+    let total = sample.kernel + sample.user
+    let system = if s.prev_total > 0u64 && total > s.prev_total { total - s.prev_total } else { 0u64 }
+    let idle = if sample.idle > s.prev_idle { sample.idle - s.prev_idle } else { 0u64 }
+    s.cpu = if system > idle { percent(system - idle, system) } else { 0.0 }
+    let ms = if s.prev_tick > 0u64 && sample.uptime_ms > s.prev_tick { sample.uptime_ms - s.prev_tick } else { 0u64 }
+    // GetSystemTimes covers only one processor group (64 processors), so the time a process
+    // could have used is worked out from the clock and the processor count.
+    let elapsed = if s.logical > 0u32 && system > 0u64 { ms * 10000u64 * s.logical.to_u64() } else { system }
+
+    let seen: Map<u32, u64> = Map.new()
+    for i in 0..s.rows.len() { seen.insert(s.rows[i].pid, i) }
+
+    let rows: Vec<Row> = []
+    let threads: u64 = 0u64
+    for p in sample.procs {
+        let used: u64 = 0u64
+        let moved: u64 = 0u64
+        let user = ""
+        let path = ""
+        let cpu_trail: Vec<f32> = []
+        let mem_trail: Vec<u64> = []
+        if seen.lookup(p.pid) is .Some(i) {
+            if s.rows[i].created == p.created {
+                for k in 0..s.rows[i].cpu_trail.len() { cpu_trail.push(s.rows[i].cpu_trail[k]) }
+                for k in 0..s.rows[i].mem_trail.len() { mem_trail.push(s.rows[i].mem_trail[k]) }
+                if p.cpu_time > s.rows[i].cpu_time { used = p.cpu_time - s.rows[i].cpu_time }
+                if p.io_bytes > s.rows[i].io_total { moved = p.io_bytes - s.rows[i].io_total }
+                user = s.rows[i].user.clone()
+                path = s.rows[i].path.clone()
+            }
+        }
+        threads += p.threads.to_u64()
+        rows.push(Row {
+            pid: p.pid, parent: p.parent, session: p.session, name: p.name.clone(), title: "", user,
+            threads: p.threads, handles: p.handles, base_priority: p.base_priority,
+            cpu: percent(used, elapsed), gpu: 0.0, memory: p.memory, peak_memory: p.peak_memory,
+            commit: p.commit, disk: if ms > 0u64 { moved * 1000u64 / ms } else { 0u64 },
+            io_total: p.io_bytes, cpu_time: p.cpu_time, created: p.created, suspended: p.suspended,
+            path, icon: ui.ImageId.none(), cpu_trail: longer(cpu_trail, percent(used, elapsed)), mem_trail,
+        })
+    }
+    s.rows = move rows
+    s.threads = threads
+    s.handles = sample.handles
+    s.prev_total = total
+    s.prev_idle = sample.idle
+    s.prev_tick = sample.uptime_ms
+    s.mem_total = sample.mem_total
+    s.mem_used = if sample.mem_total > sample.mem_avail { sample.mem_total - sample.mem_avail } else { 0u64 }
+    s.commit_limit = sample.commit_limit
+    s.commit_used = sample.commit_used
+    s.cached = sample.cached
+    s.paged_pool = sample.paged_pool
+    s.nonpaged_pool = sample.nonpaged_pool
+    s.uptime_ms = sample.uptime_ms
+    if elapsed > 0u64 {
+        s.cpu_history = pushed(s.cpu_history, s.cpu)
+        s.mem_history = pushed(s.mem_history, percent(s.mem_used, s.mem_total))
+    }
+}
+
+fn series_index(list: Vec<Series>, name: str) -> Option<u64> {
+    for i in 0..list.len() {
+        if list[i].name == name { return .Some(i) }
+    }
+    .None
+}
+
+fn history_of(list: Vec<Series>, name: str, value: f32) -> Vec<f32> {
+    match series_index(list, name) {
+        .Some(i) => pushed(list[i].values, value)
+        .None => {
+            let v: Vec<f32> = [value]
+            v
+        }
+    }
+}
+
+fn value_of(list: Vec<Reading>, name: str) -> f32 {
+    for i in 0..list.len() {
+        if list[i].name == name { return list[i].value.to_f32() }
+    }
+    0.0
+}
+
+/// Text after `marker` inside `name`.
+fn after(name: str, marker: str) -> str {
+    let b: [u8] = name
+    let m: [u8] = marker
+    if b.len() < m.len() { return "" }
+    for i in 0..(b.len() - m.len() + 1u64) {
+        let hit = true
+        for k in 0..m.len() {
+            if b[i + k] != m[k] { hit = false; break }
+        }
+        if hit { return std.text.from_utf8_lossy(b[(i + m.len())..b.len()]) }
+    }
+    ""
+}
+
+/// The number that follows `pid_` in a GPU engine instance name.
+fn engine_pid(name: str) -> u32 {
+    let b: [u8] = after(name, "pid_")
+    let n: u32 = 0u32
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { break }
+        n = n * 10u32 + (b[i] - '0').to_u32()
+    }
+    n
+}
+
+/// Folds performance-counter readings into per-device histories and per-process GPU use.
+pub fn absorb_devices(mut s: State, move d: Devices) {
+    let cores: Vec<f32> = []
+    for i in 0..d.cores.len() {
+        if !d.cores[i].name.contains("_Total") { cores.push(d.cores[i].value.to_f32()) }
+    }
+    s.cores = move cores
+    // The counter total spans every processor group.
+    for i in 0..d.cores.len() {
+        if d.cores[i].name == "_Total" {
+            s.cpu = d.cores[i].value.to_f32()
+            if !s.cpu_history.is_empty() { s.cpu_history[s.cpu_history.len() - 1u64] = s.cpu }
+        }
+    }
+
+    let disks: Vec<Series> = []
+    for i in 0..d.disk_idle.len() {
+        let name = d.disk_idle[i].name.clone()
+        if name == "_Total" { continue }
+        let idle = d.disk_idle[i].value.to_f32()
+        let active: f32 = if idle > 100.0 { 0.0 } else { 100.0 - idle }
+        disks.push(Series {
+            now: value_of(d.disk_read, name), other: value_of(d.disk_write, name),
+            extra: value_of(d.disk_response, name) * 1000.0,
+            values: history_of(s.disks, name, active), name,
+        })
+    }
+    s.disks = move disks
+
+    let nets: Vec<Series> = []
+    for i in 0..d.net_in.len() {
+        let name = d.net_in[i].name.clone()
+        let down = d.net_in[i].value.to_f32()
+        let up = value_of(d.net_out, name)
+        nets.push(Series {
+            now: down, other: up, extra: value_of(d.net_speed, name),
+            values: history_of(s.nets, name, down + up), name,
+        })
+    }
+    s.nets = move nets
+
+    let per_pid: Map<u32, f32> = Map.new()
+    for i in 0..d.gpu.len() {
+        let pid = engine_pid(d.gpu[i].name)
+        let mine = (per_pid.lookup(pid) ?? 0.0) + d.gpu[i].value.to_f32()
+        per_pid.insert(pid, mine)
+    }
+    // Each card gets its own figures. Like Windows, a card is as busy as its busiest engine type.
+    let busiest: f32 = 0.0
+    for c in 0..s.cards.len() {
+        let luid = s.cards[c].luid.clone()
+        let kinds: Vec<str> = []
+        let sums: Map<str, f32> = Map.new()
+        for i in 0..d.gpu.len() {
+            if !d.gpu[i].name.contains(luid) { continue }
+            let kind = after(d.gpu[i].name, "engtype_")
+            if kind.is_empty() { continue }
+            if !(sums.lookup(kind) is .Some(_)) { kinds.push(kind.clone()) }
+            let sum = (sums.lookup(kind) ?? 0.0) + d.gpu[i].value.to_f32()
+            sums.insert(kind.clone(), sum)
+        }
+        let top: f32 = 0.0
+        let engines = ""
+        for k in 0..kinds.len() {
+            let sum = sums.lookup(kinds[k].clone()) ?? 0.0
+            let now: f32 = if sum > 100.0 { 100.0 } else { sum }
+            if now > top { top = now }
+            if now > 0.05 { engines = "${engines}${kinds[k]} ${one_decimal(now)}%    " }
+        }
+        let memory: f64 = 0.0
+        for i in 0..d.gpu_memory.len() {
+            if d.gpu_memory[i].name.contains(luid) { memory += d.gpu_memory[i].value }
+        }
+        let shared: f64 = 0.0
+        for i in 0..d.gpu_shared.len() {
+            if d.gpu_shared[i].name.contains(luid) { shared += d.gpu_shared[i].value }
+        }
+        s.cards[c].usage = top
+        s.cards[c].engines = engines
+        s.cards[c].memory = memory.to_u64()
+        s.cards[c].shared = shared.to_u64()
+        s.cards[c].history = pushed(s.cards[c].history, top)
+        if top > busiest { busiest = top }
+    }
+    s.gpu = busiest
+    // Thermal zones report Kelvin.
+    let zones: Vec<Series> = []
+    for i in 0..d.thermal.len() {
+        let name = d.thermal[i].name.clone()
+        let c = d.thermal[i].value.to_f32() - 273.15
+        if c > 0.0 && c < 150.0 {
+            zones.push(Series { now: c, other: 0.0, extra: 0.0, values: history_of(s.zones, name, c), name })
+        }
+    }
+    s.zones = move zones
+    let speed = value_of(d.cpu_speed, "_Total")
+    s.cpu_mhz = (speed * s.cpu_info.base_mhz.to_f32() / 100.0).to_u64().to_u32()
+    let standby: f64 = 0.0
+    for i in 0..d.standby.len() { standby += d.standby[i].value }
+    for i in 0..d.standby_reserve.len() { standby += d.standby_reserve[i].value }
+    for i in 0..d.standby_core.len() { standby += d.standby_core[i].value }
+    s.standby = standby.to_u64()
+    let modified: f64 = 0.0
+    for i in 0..d.modified.len() { modified += d.modified[i].value }
+    s.modified = modified.to_u64()
+
+    for i in 0..s.rows.len() {
+        let g = per_pid.lookup(s.rows[i].pid) ?? 0.0
+        s.rows[i].gpu = if g > 100.0 { 100.0 } else { g }
+    }
+}
+
+/// Adds window titles, and account names for processes seen for the first time.
+fn enrich(mut s: State) needs { TaskSys, MemSys } {
+    let windows = app_windows()
+    for i in 0..s.rows.len() {
+        let pid = s.rows[i].pid
+        if windows.lookup(pid) is .Some(title) { s.rows[i].title = title.clone() }
+        if s.rows[i].user.is_empty() {
+            let who = user_of(pid)
+            // "-" records that Windows refused, so the lookup is not repeated every second.
+            s.rows[i].user = if who.is_empty() { "-" } else { who }
+        }
+    }
+}
+
+/// Lists the graphics cards again, keeping the history of those still there.
+fn rescan_cards(mut s: State) needs { HwSys, MemSys, RegSys } {
+    let found_cards = gpu_cards()
+    for i in 0..found_cards.len() {
+        found_cards[i].driver = driver_version(found_cards[i].name)
+        for k in 0..s.cards.len() {
+            if s.cards[k].luid == found_cards[i].luid {
+                found_cards[i].history = s.cards[k].history.clone()
+                found_cards[i].usage = s.cards[k].usage
+                found_cards[i].memory = s.cards[k].memory
+                found_cards[i].shared = s.cards[k].shared
+                found_cards[i].engines = s.cards[k].engines.clone()
+            }
+        }
+    }
+    for i in 0..s.cards.len() { close_card(s.cards[i].handle) }
+    s.cards = move found_cards
+}
+
+/// Reads the icon of each program not seen before. `budget` bounds the disk work in one tick.
+fn gather_icons(mut s: State, budget: u64) needs { TaskSys, MemSys, IconSys } {
+    let done: u64 = 0u64
+    for i in 0..s.rows.len() {
+        if s.rows[i].path.is_empty() {
+            let path = path_of(s.rows[i].pid)
+            // "-" records that Windows refused, so it is not asked again.
+            s.rows[i].path = if path.is_empty() { "-" } else { path }
+        }
+        let path = s.rows[i].path.clone()
+        if path == "-" || s.icons.lookup(path.clone()) is .Some(_) { continue }
+        if done >= budget { continue }
+        done += 1u64
+        // Zero marks "read, not uploaded yet" and also "has no icon".
+        s.icons.insert(path.clone(), 0u32)
+        let rgba = icon_pixels(path, 0i32)
+        if !rgba.is_empty() { s.pixels.push(Pixels { path, rgba }) }
+    }
+}
+
+/// Gives every row its uploaded icon, or the generic program icon.
+pub fn assign_icons(mut s: State) {
+    let generic = s.icons.lookup("generic") ?? 0u32
+    for i in 0..s.rows.len() {
+        let found_icon = s.icons.lookup(s.rows[i].path.clone()) ?? 0u32
+        s.rows[i].icon = ui.ImageId { raw: if found_icon != 0u32 { found_icon } else { generic } }
+    }
+}
+
+fn resolve_theme(mut s: State) needs { RegSys, MemSys } {
+    s.dark = match s.theme {
+        .Light => false
+        .Dark => true
+        .System => !system_uses_light()
+    }
+}
+
+fn settings_path() -> str needs { ShellSys } {
+    expand_env("%LOCALAPPDATA%\\taskman-settings.txt")
+}
+
+fn save_settings(mut s: State) needs { ShellSys, std.sys.Fs } {
+    let text = settings_text(s)
+    if text == s.saved { return }
+    s.saved = text.clone()
+    std.sys.Fs.write_atomic(settings_path(), text) catch { std.sys.IoError { .. } => {} }
+}
+
+/// Keeps each process's memory trail, counts its traffic and applies the remembered rules.
+fn follow(mut s: State) needs { NetSys, MemSys, TaskSys } {
+    if s.uptime_ms >= s.trail_tick {
+        s.trail_tick = s.uptime_ms + 10000u64
+        for i in 0..s.rows.len() {
+            s.rows[i].mem_trail = longer_bytes(s.rows[i].mem_trail, s.rows[i].memory)
+        }
+    }
+    if s.admin {
+        let flows = tcp_flows()
+        let ms = if s.flow_tick > 0u64 && s.uptime_ms > s.flow_tick { s.uptime_ms - s.flow_tick } else { 0u64 }
+        let rates = traffic(s.flows, flows, ms)
+        for i in 0..s.rows.len() { s.rows[i].net = rates.lookup(s.rows[i].pid) ?? 0u64 }
+        let next: Map<str, u64> = Map.new()
+        for i in 0..flows.len() { next.insert(flows[i].key.clone(), flows[i].bytes) }
+        s.flows = move next
+        s.flow_tick = s.uptime_ms
+    }
+    if s.rules.is_empty() { return }
+    for i in 0..s.rows.len() {
+        let pid = s.rows[i].pid
+        let born = s.rows[i].created
+        if (s.ruled.lookup(pid) ?? 0u64) == born { continue }
+        let .Some(r) = rule_for(s, s.rows[i].name) else { continue }
+        s.ruled.insert(pid, born)
+        if is_critical(pid, s.rows[i].name) { continue }
+        // Efficiency first: it sets the priority itself.
+        if s.rules[r].efficiency { let _ = set_efficiency(pid, born, true) }
+        if s.rules[r].priority != 0u32 && !s.rules[r].efficiency { let _ = set_priority(pid, born, s.rules[r].priority) }
+    }
+}
+
+fn find_users(mut s: State) needs { UseSys, MemSys } {
+    let path = s.file_text.trim().replace("\"", "")
+    s.file_users = []
+    if path.is_empty() {
+        s.file_note = "Type the full path of a file."
+        return
+    }
+    let users = users_of(path)
+    s.file_note = if users.is_empty() { "Windows reports no process holding that file." } else { "${users.len()} holding it:" }
+    s.file_users = move users
+}
+
+fn job_path() -> str needs { ShellSys } {
+    expand_env("%LOCALAPPDATA%\\taskman-drivers.txt")
+}
+
+fn start_job(mut s: State, install: bool, hardware_id: str) needs { ShellSys, std.sys.Fs } {
+    if s.job_running {
+        s.notice = "A driver job is already running."
+        return
+    }
+    if install && !s.admin {
+        s.notice = "Installing drivers needs administrator rights."
+        return
+    }
+    let out = job_path()
+    std.sys.Fs.write_atomic(out.clone(), "percent|0\nphase|Starting...\ndone|0") catch { std.sys.IoError { .. } => {} }
+    if !start_driver_job(program_folder(), out, install, hardware_id) {
+        s.notice = "The driver updater could not be started."
+        return
+    }
+    s.job = DriverJob { phase: "Starting..." }
+    s.job_running = true
+    s.job_shown = true
+    s.notice = ""
+}
+
+fn read_job(mut s: State) needs { ShellSys, std.sys.Fs, PnpSys, MemSys, HwSys, RegSys, IconSys } {
+    if !s.job_running { return }
+    let text = ""
+    text = std.sys.Fs.read_text(job_path()) catch { std.sys.IoError { .. } => ""
+        _ => "" }
+    if text.is_empty() { return }
+    s.job = parse_job(text)
+    if s.job.done {
+        s.job_running = false
+        if s.page == .Devices { reload_devices(mut s) }
+    }
+}
+
+/// Starts the sensor reader once and picks up what it last wrote.
+fn read_board(mut s: State) needs { ShellSys, std.sys.Fs } {
+    let out = expand_env("%LOCALAPPDATA%\\taskman-temps.txt")
+    if !s.board_started {
+        s.board_started = true
+        std.sys.Fs.write_atomic(out.clone(), "status|Starting the sensor reader...") catch { std.sys.IoError { .. } => {} }
+        if !start_sensors(program_folder(), out.clone()) { s.board_note = "The sensor reader could not be started." }
+    }
+    let text = ""
+    text = std.sys.Fs.read_text(out) catch { std.sys.IoError { .. } => ""
+        _ => "" }
+    if text.is_empty() { return }
+    let (readings, note) = parse_sensors(text)
+    s.board = move readings
+    s.board_note = note
+}
+
+fn refresh(mut s: State) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys, ShellSys, NetSys, std.sys.Fs } {
+    if s.admin { read_board(mut s) }
+    absorb(mut s, take_sample())
+    enrich(mut s)
+    absorb_devices(mut s, read_devices(s.counters))
+    gather_icons(mut s, 24u64)
+    assign_icons(mut s)
+    if s.uptime_ms >= s.next_scan {
+        s.next_scan = s.uptime_ms + 10000u64
+        rescan_cards(mut s)
+        s.net_info = net_info()
+        let drives: Vec<DiskInfo> = []
+        for i in 0..s.disks.len() { drives.push(disk_info(disk_index(s.disks[i].name))) }
+        s.disk_info = move drives
+    }
+    read_thermals(mut s.cards)
+    follow(mut s)
+    resolve_theme(mut s)
+    let volumes: Vec<Volume> = []
+    for i in 0..s.disks.len() {
+        let name = s.disks[i].name.clone()
+        let bytes: [u8] = name
+        for k in 1..bytes.len() {
+            if bytes[k] != ':' { continue }
+            let letter = std.text.from_utf8_lossy(bytes[(k - 1u64)..(k + 1u64)])
+            let (total, free) = drive_space(letter.clone())
+            if total > 0u64 { volumes.push(Volume { letter, total, free }) }
+        }
+    }
+    s.volumes = move volumes
+    s.detail = if s.selected != 0u32 { .Some(detail_of(s.selected)) } else { .None }
+}
+
+/// Fills the machine facts and takes the first sample. Call once before the window opens.
+pub fn start(mut s: State) needs { TaskSys, MemSys, ShellSys, RegSys, PdhSys, IconSys, HwSys, NetSys, std.sys.Fs } {
+    let saved = ""
+    saved = std.sys.Fs.read_text(settings_path()) catch { std.sys.IoError { .. } => ""
+        _ => "" }
+    load_settings(mut s, saved)
+    s.cpu_info = cpu_info()
+    s.mem_info = mem_info()
+    let generic = icon_pixels(expand_env("%SystemRoot%\\System32\\shell32.dll"), 2i32)
+    if !generic.is_empty() { s.pixels.push(Pixels { path: "generic", rgba: generic }) }
+    let art = nav_icons()
+    for i in 0..art.len() {
+        s.icons.insert(art[i].path.clone(), 0u32)
+        s.pixels.push(Pixels { path: art[i].path.clone(), rgba: art[i].rgba.clone() })
+    }
+    s.counters = open_counters()
+    s.cpu_name = reg_text(HKLM, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString")
+    s.logical = ShellSys.processors(0xFFFFu16)
+    s.admin = ShellSys.is_admin() != 0i32
+    refresh(mut s)
+    // Read the rest of the icons before the window appears.
+    gather_icons(mut s, 1000u64)
+}
+
+fn compare(a: Row, b: Row, key: SortKey) -> Ordering {
+    match key {
+        .Name => std.text.ascii_lower_str(a.name).cmp(std.text.ascii_lower_str(b.name))
+        .Pid => a.pid.cmp(b.pid)
+        .Cpu => if a.cpu < b.cpu { .Less } else if a.cpu > b.cpu { .Greater } else { .Equal }
+        .Gpu => if a.gpu < b.gpu { .Less } else if a.gpu > b.gpu { .Greater } else { .Equal }
+        .Memory => a.memory.cmp(b.memory)
+        .Disk => a.disk.cmp(b.disk)
+        .Threads => a.threads.cmp(b.threads)
+        .Network => a.net.cmp(b.net)
+    }
+}
+
+pub fn found(text: str, query: str) -> bool {
+    let needle = std.text.ascii_lower_str(query.trim())
+    needle.is_empty() || std.text.ascii_lower_str(text).contains(needle)
+}
+
+fn matches(r: Row, needle: str, filter: Filter) -> bool {
+    let kind_ok = match filter {
+        .All => true
+        .Apps => !r.title.is_empty()
+        .Background => r.title.is_empty()
+    }
+    if !kind_ok { return false }
+    if needle.is_empty() { return true }
+    std.text.ascii_lower_str(r.name).contains(needle)
+        || std.text.ascii_lower_str(r.title).contains(needle)
+        || "${r.pid}".contains(needle)
+}
+
+/// Indices into `s.rows` that pass the search and filter, in display order. Ties break by PID.
+pub fn visible(s: State) -> Vec<u64> {
+    let needle = std.text.ascii_lower_str(s.query.trim())
+    let out: Vec<u64> = []
+    for i in 0..s.rows.len() {
+        if matches(s.rows[i], needle, s.filter) { out.push(i) }
+    }
+    out.sort_by { a, b =>
+        let first = compare(s.rows[a], s.rows[b], s.sort)
+        if first is .Equal {
+            s.rows[a].pid.cmp(s.rows[b].pid)
+        } else if s.descending {
+            first.reverse()
+        } else {
+            first
+        }
+    }
+    out
+}
+
+pub fn row_of(s: State, pid: u32) -> Option<u64> {
+    for i in 0..s.rows.len() {
+        if s.rows[i].pid == pid { return .Some(i) }
+    }
+    .None
+}
+
+/// `pid` and everything it started, as row indices. A child must be younger than its parent,
+/// which rejects links left over from a reused PID.
+pub fn tree_of(s: State, pid: u32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let .Some(root) = row_of(s, pid) else { return out }
+    out.push(root)
+    let at: u64 = 0u64
+    while at < out.len() {
+        let parent = out[at]
+        for i in 0..s.rows.len() {
+            if s.rows[i].parent == s.rows[parent].pid && s.rows[i].created > s.rows[parent].created {
+                out.push(i)
+            }
+        }
+        at += 1u64
+    }
+    out
+}
+
+/// Totals for one program name, or one account.
+pub struct Usage {
+    pub name: str
+    pub count: u64
+    pub cpu: f32
+    pub memory: u64
+    pub cpu_time: u64
+    pub io_total: u64
+}
+
+/// Indices into `s.services` that pass the search, in display order. Ties break by name.
+pub fn service_order(s: State) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.services.len() {
+        if found(s.services[i].name, s.query) || found(s.services[i].title, s.query) || found(s.services[i].group, s.query) { out.push(i) }
+    }
+    out.sort_by { a, b =>
+        let x = s.services[a]
+        let y = s.services[b]
+        let first = match s.service_sort {
+            .Name => std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name))
+            .Description => std.text.ascii_lower_str(x.title).cmp(std.text.ascii_lower_str(y.title))
+            .Pid => x.pid.cmp(y.pid)
+            .Status => service_state(x.state).cmp(service_state(y.state))
+            .Group => std.text.ascii_lower_str(x.group).cmp(std.text.ascii_lower_str(y.group))
+        }
+        let full = if first is .Equal { std.text.ascii_lower_str(x.name).cmp(std.text.ascii_lower_str(y.name)) } else { first }
+        if s.service_descending { full.reverse() } else { full }
+    }
+    out
+}
+
+/// One class of devices and the indices of its members, ready to show.
+pub struct DeviceGroup {
+    pub name: str
+    pub members: Vec<u64>
+    pub problems: u64
+}
+
+/// Devices that pass the search, grouped by class. Classes and devices are in name order.
+pub fn device_groups(s: State) -> Vec<DeviceGroup> {
+    let order: Vec<u64> = []
+    for i in 0..s.devices.len() {
+        if s.problems_only && s.devices[i].problem == 0u32 { continue }
+        if found(s.devices[i].name, s.query) || found(s.devices[i].class_name, s.query) || found(s.devices[i].hardware_id, s.query) { order.push(i) }
+    }
+    order.sort_by { a, b =>
+        let first = std.text.ascii_lower_str(s.devices[a].class_name).cmp(std.text.ascii_lower_str(s.devices[b].class_name))
+        if first is .Equal { std.text.ascii_lower_str(s.devices[a].name).cmp(std.text.ascii_lower_str(s.devices[b].name)) } else { first }
+    }
+    let out: Vec<DeviceGroup> = []
+    for i in order {
+        if out.is_empty() || out[out.len() - 1u64].name != s.devices[i].class_name {
+            out.push(DeviceGroup { name: s.devices[i].class_name.clone(), members: [], problems: 0u64 })
+        }
+        let last = out.len() - 1u64
+        out[last].members.push(i)
+        if s.devices[i].problem != 0u32 { out[last].problems += 1u64 }
+    }
+    out
+}
+
+/// A class is open when the user opened it, when searching, or when something in it is wrong.
+pub fn class_open(s: State, g: DeviceGroup) -> bool {
+    if !s.query.trim().is_empty() || g.problems > 0u64 { return true }
+    for i in 0..s.open_classes.len() {
+        if s.open_classes[i] == g.name { return true }
+    }
+    false
+}
+
+/// Devices Windows reports something wrong with.
+pub fn problem_count(s: State) -> u64 {
+    let n: u64 = 0u64
+    for i in 0..s.devices.len() {
+        if s.devices[i].problem != 0u32 { n += 1u64 }
+    }
+    n
+}
+
+pub fn device_at(s: State, id: str) -> Option<u64> {
+    for i in 0..s.devices.len() {
+        if s.devices[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Whether removing or switching off this device is safe enough to offer.
+pub fn removable(d: PnpDevice) -> bool {
+    d.can_disable || d.problem != 0u32 || !d.present
+}
+
+fn reload_devices(mut s: State) needs { PnpSys, MemSys, HwSys, RegSys, IconSys, ShellSys } {
+    s.devices = list_devices(s.hidden_devices)
+    for i in 0..s.devices.len() {
+        let key = s.devices[i].art.clone()
+        if key.is_empty() || s.icons.lookup(key.clone()) is .Some(_) { continue }
+        let (file, index) = icon_source(key)
+        load_icon(mut s, key, expand_env(file), index)
+    }
+}
+
+/// Reads an icon once and queues it for the window under `key`.
+fn load_icon(mut s: State, move key: str, file: str, index: i32) needs { IconSys, MemSys } {
+    if s.icons.lookup(key.clone()) is .Some(_) { return }
+    s.icons.insert(key.clone(), 0u32)
+    let rgba = icon_pixels(file, index)
+    if !rgba.is_empty() { s.pixels.push(Pixels { path: key, rgba }) }
+}
+
+fn reload_startup(mut s: State) needs { RegSys, MemSys, IconSys, ShellSys } {
+    s.startup = list_startup()
+    for i in 0..s.startup.len() {
+        let program = program_of(s.startup[i].command)
+        if program.is_empty() { continue }
+        load_icon(mut s, program.clone(), expand_env(program), 0i32)
+    }
+}
+
+fn device_done(mut s: State, ok: bool, reboot: bool, done: str) {
+    if ok && reboot {
+        s.notice = "${done} Restart the computer to finish."
+    } else {
+        report_device(mut s, ok, done)
+    }
+}
+
+fn report_device(mut s: State, ok: bool, done: str) {
+    s.notice = if ok {
+        done.clone()
+    } else if s.admin {
+        "Windows refused. The device may not allow this, or there is no earlier driver."
+    } else {
+        "Windows refused. Changing devices needs administrator rights."
+    }
+}
+
+fn change_device(mut s: State, action: DeviceAction) needs { PnpSys, MemSys, HwSys, RegSys, IconSys, ShellSys } {
+    let .Some(i) = device_at(s, s.device_id) else { return }
+    let id = s.devices[i].id.clone()
+    match action {
+        .Disable => {
+            if !s.devices[i].can_disable {
+                s.notice = "Windows needs this device, so it cannot be switched off."
+                return
+            }
+            let ok = set_device(id, false)
+            report_device(mut s, ok, "Device disabled.")
+        }
+        .Uninstall => {
+            if !removable(s.devices[i]) {
+                s.notice = "Windows needs this device, so it is not removed here."
+                return
+            }
+            let (ok, reboot) = change_driver(id, false)
+            device_done(mut s, ok, reboot, "Device uninstalled.")
+        }
+        .RollBack => {
+            let (ok, reboot) = change_driver(id, true)
+            device_done(mut s, ok, reboot, "Previous driver restored.")
+        }
+    }
+    reload_devices(mut s)
+}
+
+/// Starts the service being restarted once it has stopped, and gives up after half a minute.
+fn finish_restart(mut s: State) needs { SvcSys, MemSys } {
+    if s.restarting.is_empty() { return }
+    for i in 0..s.services.len() {
+        if s.services[i].name == s.restarting && s.services[i].state == 1u32 {
+            let ok = set_service(s.restarting, true)
+            s.notice = if ok { "Restarted ${s.restarting}." } else { "${s.restarting} stopped but would not start again." }
+            s.restarting = ""
+            return
+        }
+    }
+    if s.uptime_ms > s.restart_deadline {
+        s.notice = "${s.restarting} did not stop, so it was not restarted."
+        s.restarting = ""
+    }
+}
+
+/// Rows summed by account (`by_user`) or by program name, largest first.
+pub fn totals(s: State, by_user: bool) -> Vec<Usage> {
+    let out: Vec<Usage> = []
+    let index: Map<str, u64> = Map.new()
+    for i in 0..s.rows.len() {
+        let key = if by_user {
+            if s.rows[i].user == "-" { "Protected processes" } else { s.rows[i].user.clone() }
+        } else {
+            s.rows[i].name.clone()
+        }
+        if !found(key, s.query) { continue }
+        let at = match index.lookup(key.clone()) {
+            .Some(n) => n
+            .None => {
+                let n = out.len()
+                index.insert(key.clone(), n)
+                out.push(Usage { name: key, count: 0u64, cpu: 0.0, memory: 0u64, cpu_time: 0u64, io_total: 0u64 })
+                n
+            }
+        }
+        out[at].count += 1u64
+        out[at].cpu += s.rows[i].cpu
+        out[at].memory += s.rows[i].memory
+        out[at].cpu_time += s.rows[i].cpu_time
+        out[at].io_total += s.rows[i].io_total
+    }
+    let order: Vec<u64> = []
+    for i in 0..out.len() { order.push(i) }
+    order.sort_by { a, b =>
+        if by_user { out[b].memory.cmp(out[a].memory) } else { out[b].cpu_time.cmp(out[a].cpu_time) }
+    }
+    let sorted: Vec<Usage> = []
+    for i in order {
+        sorted.push(Usage {
+            name: out[i].name.clone(), count: out[i].count, cpu: out[i].cpu, memory: out[i].memory,
+            cpu_time: out[i].cpu_time, io_total: out[i].io_total,
+        })
+    }
+    sorted
+}
+
+fn csv_cell(text: str) -> str {
+    "\"${text.replace("\"", "\"\"")}\""
+}
+
+pub fn csv_of(s: State) -> str {
+    let out = "Name,PID,User,CPU %,Memory bytes,Disk bytes/s,Threads,Handles\r\n"
+    for i in visible(s) {
+        out = "${out}${csv_cell(s.rows[i].name)},${s.rows[i].pid},${csv_cell(s.rows[i].user)},${one_decimal(s.rows[i].cpu)},${s.rows[i].memory},${s.rows[i].disk},${s.rows[i].threads},${s.rows[i].handles}\r\n"
+    }
+    out
+}
+
+fn move_selection(mut s: State, down: bool) {
+    let order: Vec<u64> = []
+    let shown = table(s)
+    for k in 0..shown.len() {
+        if shown[k].count == 1u64 { order.push(shown[k].index) }
+    }
+    if order.len() == 0u64 { return }
+    let at: Option<u64> = .None
+    for i in 0..order.len() {
+        if s.rows[order[i]].pid == s.selected { at = .Some(i) }
+    }
+    let next = match at {
+        .None => 0u64
+        .Some(i) => if down {
+            if i + 1u64 < order.len() { i + 1u64 } else { i }
+        } else if i > 0u64 { i - 1u64 } else { 0u64 }
+    }
+    s.selected = s.rows[order[next]].pid
+    s.pending = .None
+}
+
+/// Why this app will not end or freeze a process, or "" when it will.
+fn guarded(pid: u32, name: str) -> str needs { TaskSys, ShellSys } {
+    if pid == ShellSys.own_pid() { return "That is Task Manager itself. Close the window instead." }
+    if is_critical(pid, name) { return "${name} is part of Windows. Ending or freezing it would crash the PC." }
+    ""
+}
+
+fn ask_end(mut s: State, tree: bool) needs { TaskSys, ShellSys } {
+    let .Some(i) = row_of(s, s.selected) else { return }
+    let why = guarded(s.rows[i].pid, s.rows[i].name)
+    if !why.is_empty() {
+        s.pending = .None
+        s.notice = move why
+        return
+    }
+    s.pending = .Some(Target { pid: s.rows[i].pid, created: s.rows[i].created, tree })
+    s.notice = ""
+}
+
+fn confirm_end(mut s: State) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys, ShellSys, NetSys, std.sys.Fs } {
+    let .Some(t) = s.pending else { return }
+    s.pending = .None
+    if t.tree {
+        let ended: u64 = 0u64
+        let all = tree_of(s, t.pid)
+        for i in all {
+            if !guarded(s.rows[i].pid, s.rows[i].name).is_empty() { continue }
+            if end_process(s.rows[i].pid, s.rows[i].created) { ended += 1u64 }
+        }
+        s.notice = "Ended ${ended} of ${all.len()} processes in the tree."
+    } else if end_process(t.pid, t.created) {
+        s.notice = "Ended process ${t.pid}."
+    } else {
+        s.notice = "Could not end process ${t.pid}. It may have exited, or it needs administrator rights."
+        return
+    }
+    s.selected = 0u32
+    refresh(mut s)
+}
+
+fn end_marked(mut s: State) needs { TaskSys, MemSys, PdhSys, IconSys, HwSys, RegSys, ShellSys, NetSys, std.sys.Fs } {
+    s.ask_marked = false
+    let ended: u64 = 0u64
+    let total = s.marked.len()
+    for k in 0..total {
+        let t = s.marked[k]
+        let .Some(i) = row_of(s, t.pid) else { continue }
+        if !guarded(t.pid, s.rows[i].name).is_empty() { continue }
+        if end_process(t.pid, t.created) { ended += 1u64 }
+    }
+    s.marked = []
+    s.selected = 0u32
+    s.notice = "Ended ${ended} of ${total} marked processes."
+    refresh(mut s)
+}
+
+fn report(mut s: State, ok: bool, done: str) {
+    s.notice = if ok {
+        done.clone()
+    } else if s.admin {
+        "Windows refused. The process may be protected or may have exited."
+    } else {
+        "Windows refused. This usually needs administrator rights."
+    }
+}
+
+/// Runs an action on the selected process, then re-reads it.
+fn act(mut s: State, msg: Msg) needs { TaskSys, MemSys, ShellSys } {
+    let .Some(i) = row_of(s, s.selected) else { return }
+    let pid = s.rows[i].pid
+    let born = s.rows[i].created
+    if msg is .Suspend(true) {
+        let why = guarded(pid, s.rows[i].name)
+        if !why.is_empty() {
+            s.notice = move why
+            return
+        }
+    }
+    match msg {
+        .Suspend(on) => report(mut s, suspend_process(pid, born, on), if on { "Suspended." } else { "Resumed." })
+        .Priority(class) => report(mut s, set_priority(pid, born, class), "Priority changed.")
+        .Efficiency(on) => report(mut s, set_efficiency(pid, born, on), if on { "Efficiency mode on." } else { "Efficiency mode off." })
+        .ToggleCore(core) => {
+            let mask: u64 = match s.detail {
+                .Some(d) => d.affinity
+                .None => 0u64
+            }
+            let next = mask ^ (1u64 << core.to_u32())
+            if next == 0u64 {
+                s.notice = "A process needs at least one processor."
+            } else {
+                report(mut s, set_process_affinity(pid, born, next), "Processor affinity changed.")
+            }
+        }
+        _ => {}
+    }
+    s.detail = .Some(detail_of(pid))
+}
+
+fn with_path(mut s: State, properties: bool) needs { ShellSys } {
+    let path = match s.detail {
+        .Some(d) => d.path.clone()
+        .None => ""
+    }
+    if path.is_empty() {
+        s.notice = "Windows does not give this process's file location."
+        return
+    }
+    let ok = if properties { show_properties(path) } else { open_location(path) }
+    report(mut s, ok, "")
+}
+
+/// The palette's commands, in the order shown; `command` gives what each one does.
+pub fn command_titles() -> Vec<str> {
+    [
+        "Go to Processes", "Go to Performance", "Go to App history", "Go to Startup apps",
+        "Go to Users", "Go to Services", "Go to Devices", "Go to Settings",
+        "Run new task", "Who is using a file", "Export processes to CSV", "Check for driver updates",
+        "Always on top", "Light theme", "Dark theme", "Follow the Windows theme", "Restart as administrator",
+    ]
+}
+
+fn command(k: u64) -> Msg {
+    match k {
+        0u64 => .Open(.Processes)
+        1u64 => .Open(.Performance)
+        2u64 => .Open(.History)
+        3u64 => .Open(.Startup)
+        4u64 => .Open(.Users)
+        5u64 => .Open(.Services)
+        6u64 => .Open(.Devices)
+        7u64 => .Open(.Settings)
+        8u64 => .RunToggle
+        9u64 => .FileToggle
+        10u64 => .Export
+        11u64 => .CheckDrivers
+        12u64 => .OnTop
+        13u64 => .Theme(.Light)
+        14u64 => .Theme(.Dark)
+        15u64 => .Theme(.System)
+        _ => .Elevate
+    }
+}
+
+pub fn apply(mut s: State, move msg: Msg) needs { TaskSys, MemSys, ShellSys, SvcSys, RegSys, PdhSys, IconSys, HwSys, DumpSys, PnpSys, UseSys, NetSys, std.sys.Fs } {
+    match move msg {
+        .Span(n) => s.span = n
+        .RememberRule => {
+            if row_of(s, s.selected) is .Some(i) {
+                if s.detail is .Some(d) {
+                    let name = s.rows[i].name.clone()
+                    let priority = d.priority
+                    toggle_rule(mut s, move name, priority, priority == PRIORITY_LOW)
+                }
+            }
+        }
+        .PaletteToggle => { s.palette_open = !s.palette_open; s.palette_text = "" }
+        .PaletteText(text) => s.palette_text = move text
+        .RunCommand(k) => {
+            s.palette_open = false
+            if k >= command_titles().len() { return }
+            // The update check reports on the Devices page.
+            if k == 11u64 { apply(mut s, .Open(.Devices)) }
+            apply(mut s, command(k))
+        }
+        .FileToggle => { s.file_open = !s.file_open; s.file_users = []; s.file_note = "" }
+        .FileText(text) => s.file_text = move text
+        .FindUsers => find_users(mut s)
+        .ShowProcess(pid) => {
+            s.file_open = false
+            s.page = .Processes
+            s.mode = .List
+            s.filter = .All
+            s.query = "${pid}"
+            s.multi = false
+            s.selected = pid
+            s.detail = .Some(detail_of(pid))
+        }
+        .Tick => {
+            refresh(mut s)
+            s.ticks += 1u64
+            if !s.restarting.is_empty() || (s.page == .Services && s.ticks % 5u64 == 0u64) { s.services = list_services() }
+            finish_restart(mut s)
+        }
+        .CheckDrivers => start_job(mut s, false, "")
+        .AskUpdate(id) => {
+            s.device_ask = .None
+            s.update_ask = .Some(move id)
+            s.notice = ""
+        }
+        .ConfirmUpdate => {
+            let id = match s.update_ask {
+                .Some(text) => text.clone()
+                .None => return
+            }
+            s.update_ask = .None
+            start_job(mut s, true, id)
+        }
+        .CloseUpdates => {
+            if s.update_ask is .Some(_) {
+                s.update_ask = .None
+            } else if !s.job_running {
+                s.job_shown = false
+            }
+        }
+        .JobTick => read_job(mut s)
+        .Open(page) => {
+            s.update_ask = .None
+            s.page = page
+            s.pending = .None
+            s.notice = ""
+            s.query = ""
+            if page == .Services { s.services = list_services() }
+            if page == .Startup { reload_startup(mut s) }
+            s.device_ask = .None
+            if page == .Devices { reload_devices(mut s) }
+        }
+        .Show(device, unit) => {
+            s.device = device
+            s.unit = unit
+        }
+        .Search(q) => { s.query = move q; s.pending = .None }
+        .Sort(key) => {
+            if s.sort == key {
+                s.descending = !s.descending
+            } else {
+                s.sort = key
+                s.descending = key != .Name && key != .Pid
+            }
+        }
+        .Only(f) => s.filter = f
+        .SetView(mode) => s.mode = mode
+        .ToggleGroup(name) => toggle_group(mut s, move name)
+        .ColumnsPanel => s.columns_open = !s.columns_open
+        .ToggleColumn(c) => toggle_column(mut s, c)
+        .ColumnLeft(c) => move_column_left(mut s, c)
+        .ColumnWidth(c, wider) => resize_column(mut s, c, wider)
+        .MultiSelect => {
+            s.multi = !s.multi
+            s.marked = []
+            s.ask_marked = false
+        }
+        .AskMarked => {
+            if s.page == .Processes && !s.marked.is_empty() {
+                s.pending = .None
+                s.ask_marked = true
+                s.notice = ""
+            }
+        }
+        .Select(pid) => {
+            if s.multi {
+                toggle_mark(mut s, pid)
+                s.ask_marked = false
+                return
+            }
+            s.selected = if s.selected == pid { 0u32 } else { pid }
+            s.pending = .None
+            s.notice = ""
+            s.detail = if s.selected != 0u32 { .Some(detail_of(s.selected)) } else { .None }
+        }
+        .Move(down) => {
+            move_selection(mut s, down)
+            if s.selected != 0u32 { s.detail = .Some(detail_of(s.selected)) }
+        }
+        .AskEnd => { if s.page == .Processes { ask_end(mut s, false) } }
+        .AskTree => { if s.page == .Processes { ask_end(mut s, true) } }
+        .Cancel => {
+            if s.palette_open {
+                s.palette_open = false
+            } else if s.file_open {
+                s.file_open = false
+            } else if s.ask_marked {
+                s.ask_marked = false
+            } else if s.device_ask is .Some(_) {
+                s.device_ask = .None
+            } else if s.run_open {
+                s.run_open = false
+            } else if s.pending is .Some(_) {
+                s.pending = .None
+            } else {
+                s.selected = 0u32
+                s.detail = .None
+            }
+            s.notice = ""
+        }
+        .ConfirmEnd => { if s.ask_marked { end_marked(mut s) } else { confirm_end(mut s) } }
+        .SetSpeed(speed) => s.speed = speed
+        .Suspend(on) => act(mut s, .Suspend(on))
+        .Priority(class) => act(mut s, .Priority(class))
+        .Efficiency(on) => act(mut s, .Efficiency(on))
+        .ToggleCore(core) => act(mut s, .ToggleCore(core))
+        .OpenFile => with_path(mut s, false)
+        .Properties => with_path(mut s, true)
+        .SearchOnline => {
+            if row_of(s, s.selected) is .Some(i) { report(mut s, search_online(s.rows[i].name), "") }
+        }
+        .RunToggle => { s.run_open = !s.run_open; s.notice = "" }
+        .RunText(text) => s.run_text = move text
+        .RunElevated => s.run_elevated = !s.run_elevated
+        .RunGo => {
+            if s.run_text.trim().is_empty() { return }
+            if run_task(s.run_text, s.run_elevated) {
+                s.run_open = false
+                s.run_text = ""
+                s.notice = "Task started."
+            } else {
+                s.notice = "Windows could not start that. Check the name or path."
+            }
+        }
+        .Export => {
+            let path = expand_env("%USERPROFILE%\\taskman-processes.csv")
+            let text = csv_of(s)
+            let ok = true
+            std.sys.Fs.write_atomic(path, text) catch { std.sys.IoError { .. } => ok = false }
+            s.notice = if ok { "Saved ${path}" } else { "Could not write ${path}" }
+        }
+        .Elevate => {
+            let buf = units(1024u64)
+            let ok = ShellSys.own_path(0u64, mut buf, 1024u32) > 0u32 && restart_elevated(wide_units(buf.view_of()))
+            // ShellExecute returns after the Windows prompt is answered, so a refusal keeps this window.
+            s.quit = ok
+            if !ok { s.notice = "Not started." }
+        }
+        .Refresh => {
+            if s.page == .Services { s.services = list_services() }
+            if s.page == .Startup { reload_startup(mut s) }
+            if s.page == .Devices { reload_devices(mut s) }
+        }
+        .PickDevice(id) => { s.device_id = move id; s.device_ask = .None; s.notice = "" }
+        .ToggleClass(name) => {
+            let kept: Vec<str> = []
+            for i in 0..s.open_classes.len() {
+                if s.open_classes[i] != name { kept.push(s.open_classes[i].clone()) }
+            }
+            if kept.len() == s.open_classes.len() { kept.push(move name) }
+            s.open_classes = move kept
+        }
+        .ProblemsOnly => s.problems_only = !s.problems_only
+        .ShowHidden => {
+            s.hidden_devices = !s.hidden_devices
+            reload_devices(mut s)
+        }
+        .ScanHardware => {
+            let ok = scan_hardware()
+            report_device(mut s, ok, "Scanned for hardware changes.")
+            reload_devices(mut s)
+        }
+        .EnableDevice => {
+            let ok = set_device(s.device_id, true)
+            report_device(mut s, ok, "Device enabled.")
+            reload_devices(mut s)
+        }
+        .AskDevice(action) => { s.device_ask = .Some(action); s.notice = "" }
+        .ConfirmDevice => {
+            let .Some(action) = s.device_ask else { return }
+            s.device_ask = .None
+            change_device(mut s, action)
+        }
+        .InfText(text) => s.inf_path = move text
+        .InstallInf => {
+            let path = s.inf_path.trim().clone()
+            if !std.text.ascii_lower_str(path).ends_with(".inf") {
+                s.notice = "Give the full path of a driver's .inf file."
+                return
+            }
+            let (ok, reboot) = add_driver(path)
+            device_done(mut s, ok, reboot, "Driver installed.")
+            reload_devices(mut s)
+        }
+        .WindowsUpdate => { report(mut s, run_task("ms-settings:windowsupdate", false), "") }
+        .PickService(name) => { s.service = move name; s.notice = "" }
+        .Service(start_it) => {
+            if s.service.is_empty() { return }
+            let ok = set_service(s.service, start_it)
+            report(mut s, ok, if start_it { "Start requested." } else { "Stop requested." })
+            s.services = list_services()
+        }
+        .RestartService => {
+            if s.service.is_empty() { return }
+            if set_service(s.service, false) {
+                s.restarting = s.service.clone()
+                s.restart_deadline = s.uptime_ms + 30000u64
+                s.notice = "Restarting ${s.service}..."
+            } else {
+                report(mut s, false, "")
+            }
+            s.services = list_services()
+        }
+        .SortServices(key) => {
+            if s.service_sort == key {
+                s.service_descending = !s.service_descending
+            } else {
+                s.service_sort = key
+                s.service_descending = false
+            }
+        }
+        .Theme(choice) => {
+            s.theme = choice
+            resolve_theme(mut s)
+        }
+        .OnTop => s.on_top = !s.on_top
+        .Dump => {
+            if row_of(s, s.selected) is .Some(i) {
+                let file = expand_env("%TEMP%\\${s.rows[i].name}-${s.rows[i].pid}.dmp")
+                let ok = write_dump(s.rows[i].pid, s.rows[i].created, file)
+                report(mut s, ok, "Dump written to ${file}")
+            }
+        }
+        .OpenServices => {
+            report(mut s, run_task("services.msc", false), "")
+        }
+        .Startup(i) => {
+            if i >= s.startup.len() { return }
+            let on = !s.startup[i].enabled
+            let ok = set_startup(s.startup[i].root, s.startup[i].flag_key, s.startup[i].name, on)
+            report(mut s, ok, if on { "Enabled at sign-in." } else { "Disabled at sign-in." })
+            reload_startup(mut s)
+        }
+    }
+    save_settings(mut s)
+}
+
+/// `12.3` style, one decimal place.
+pub fn one_decimal(x: f32) -> str {
+    let tenths = (x * 10.0 + 0.5).to_u64()
+    "${tenths / 10u64}.${tenths % 10u64}"
+}
+
+pub fn bytes_text(n: u64) -> str {
+    let KB: u64 = 1024u64
+    let MB: u64 = 1048576u64
+    let GB: u64 = 1073741824u64
+    if n >= GB { return "${one_decimal((n.to_f64() / GB.to_f64()).to_f32())} GB" }
+    if n >= MB { return "${one_decimal((n.to_f64() / MB.to_f64()).to_f32())} MB" }
+    "${n / KB} KB"
+}
+
+pub fn rate_text(per_second: u64) -> str {
+    if per_second < 1024u64 { return "0 KB/s" }
+    "${bytes_text(per_second)}/s"
+}
+
+/// Processor time in 100ns units as `h:mm:ss`.
+pub fn cpu_time_text(units_100ns: u64) -> str {
+    let secs = units_100ns / 10_000_000u64
+    let m = (secs / 60u64) % 60u64
+    let sec = secs % 60u64
+    "${secs / 3600u64}:${if m < 10u64 { "0" } else { "" }}${m}:${if sec < 10u64 { "0" } else { "" }}${sec}"
+}
+
+pub fn priority_text(class: u32) -> str {
+    match class {
+        0x40u32 => "Low"
+        0x4000u32 => "Below normal"
+        0x20u32 => "Normal"
+        0x8000u32 => "Above normal"
+        0x80u32 => "High"
+        0x100u32 => "Realtime"
+        _ => "Unknown"
+    }
+}
+
+pub fn uptime_text(ms: u64) -> str {
+    let minutes = ms / 60000u64
+    "${minutes / 1440u64}d ${(minutes / 60u64) % 24u64}h ${minutes % 60u64}m"
+}

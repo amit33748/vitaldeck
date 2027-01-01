@@ -1,0 +1,108 @@
+namespace taskman
+
+// Native memory for Win32 calls that return variable-length records, and byte decoders.
+
+/// A non-null C pointer, matching the std runtime's declaration of `memcpy`.
+@derive(Copy)
+@repr(transparent)
+pub struct RawPtr {
+    priv addr: u64
+}
+
+fn raw_ptr(addr: u64) -> Option<RawPtr> {
+    if addr == 0u64 { .None } else { .Some(RawPtr { addr }) }
+}
+
+pub shareable extern service MemSys {
+    fn process_heap() -> u64 = "GetProcessHeap";
+    fn alloc(heap: u64, flags: u32, bytes: std.ffi.CSize) -> u64 = "HeapAlloc";
+    fn free(heap: u64, flags: u32, mem: u64) -> i32 = "HeapFree";
+    fn copy_out(@ptr mut dst: [u8], src: Option<RawPtr>, n: std.ffi.CSize) -> Option<RawPtr> = "memcpy";
+    fn copy_in(dst: Option<RawPtr>, @ptr src: [u16], n: std.ffi.CSize) = "RtlMoveMemory";
+}
+
+/// Writes UTF-16 code units (or any 16-bit fields) to a native address.
+pub fn mem_write(addr: u64, units: [u16]) needs { MemSys } {
+    if addr != 0u64 { MemSys.copy_in(raw_ptr(addr), units, std.ffi.CSize.from_u64(units.len() * 2u64)) }
+}
+
+/// Zeroed heap block. Returns 0 when Windows is out of memory. Release with `mem_free`.
+pub fn mem_alloc(n: u64) -> u64 needs { MemSys } {
+    MemSys.alloc(MemSys.process_heap(), 8u32, std.ffi.CSize.from_u64(n))
+}
+
+pub fn mem_free(addr: u64) needs { MemSys } {
+    if addr != 0u64 { let _ = MemSys.free(MemSys.process_heap(), 0u32, addr) }
+}
+
+/// Copies `n` bytes starting at a native address into an owned buffer.
+pub fn mem_read(addr: u64, n: u64) -> std.bytes.Bytes needs { MemSys } {
+    let bytes = std.bytes.Bytes.zeroed(n)
+    if n > 0u64 && addr != 0u64 {
+        let dst = bytes.slice_mut(0u64, n)
+        let _ = MemSys.copy_out(mut dst, raw_ptr(addr), std.ffi.CSize.from_u64(n))
+    }
+    bytes
+}
+
+pub fn u16_at(b: [u8], at: u64) -> u16 {
+    if at + 2u64 > b.len() { return 0u16 }
+    b[at].to_u16() | (b[at + 1u64].to_u16() << 8u16)
+}
+
+pub fn u32_at(b: [u8], at: u64) -> u32 {
+    u16_at(b, at).to_u32() | (u16_at(b, at + 2u64).to_u32() << 16u32)
+}
+
+pub fn u64_at(b: [u8], at: u64) -> u64 {
+    u32_at(b, at).to_u64() | (u32_at(b, at + 4u64).to_u64() << 32u32)
+}
+
+/// UTF-16 code units up to the first NUL, starting at byte `at`, at most `max` units.
+pub fn wide_at(b: [u8], at: u64, max: u64) -> str {
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < max {
+        let u = u16_at(b, at + i * 2u64)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+/// The string a native pointer inside a copied block refers to. `base` is the block's address.
+pub fn wide_ptr(b: [u8], base: u64, ptr: u64, max: u64) -> str {
+    if ptr < base || ptr >= base + b.len() { return "" }
+    wide_at(b, ptr - base, max)
+}
+
+/// A NUL-terminated string read straight from native memory Windows owns.
+pub fn wide_native(addr: u64, max: u64) -> str needs { MemSys } {
+    if addr == 0u64 { return "" }
+    let units: Vec<u16> = []
+    let i: u64 = 0u64
+    while i < max {
+        let u = u16_at(mem_read(addr + i * 2u64, 2u64).view_of(), 0u64)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    std.utf16.utf16_to_utf8_lossy(units.view_of())
+}
+
+pub fn wide_units(units: [u16]) -> str {
+    let n: u64 = 0u64
+    while n < units.len() && units[n] != 0u16 { n += 1u64 }
+    std.utf16.utf16_to_utf8_lossy(units[0u64..n])
+}
+
+pub fn wz(s: str) -> Vec<u16> {
+    std.sys.utf8_to_utf16_nul(s)
+}
+
+pub fn units(n: u64) -> Vec<u16> {
+    let v: Vec<u16> = []
+    for _i in 0..n { v.push(0u16) }
+    v
+}

@@ -1,0 +1,265 @@
+namespace taskman
+
+// What the process table shows: its layouts, its columns and the rows marked together.
+
+@derive(Copy, Eq)
+pub enum ViewMode { List, Grouped, Tree }
+
+@derive(Copy, Eq)
+pub enum Column { Pid, Cpu, Memory, Disk, Gpu, Threads, Network, Trend }
+
+@derive(Copy, Eq)
+pub struct ColumnSpec {
+    pub column: Column
+    pub width: f32
+    pub shown: bool
+}
+
+const COLUMN_MIN: f32 = 48.0
+const COLUMN_MAX: f32 = 180.0
+
+/// One row of the table. For a group head the figures are the group's totals.
+pub struct Line {
+    /// Index into `s.rows`; for a group head, its first member.
+    pub index: u64
+    pub depth: u32
+    /// Processes this row stands for; more than 1 only for a group head.
+    pub count: u64
+    pub cpu: f32
+    pub gpu: f32
+    pub memory: u64
+    pub disk: u64
+    pub threads: u32
+    pub net: u64
+}
+
+pub fn default_columns() -> Vec<ColumnSpec> {
+    [
+        ColumnSpec { column: .Pid, width: 62.0, shown: true },
+        ColumnSpec { column: .Cpu, width: 70.0, shown: true },
+        ColumnSpec { column: .Memory, width: 94.0, shown: true },
+        ColumnSpec { column: .Disk, width: 94.0, shown: true },
+        ColumnSpec { column: .Gpu, width: 62.0, shown: true },
+        ColumnSpec { column: .Threads, width: 64.0, shown: true },
+        ColumnSpec { column: .Network, width: 94.0, shown: false },
+        ColumnSpec { column: .Trend, width: 72.0, shown: true },
+    ]
+}
+
+/// The columns in their order; the usual set until something is changed.
+pub fn columns(s: State) -> Vec<ColumnSpec> {
+    if s.columns.is_empty() { return default_columns() }
+    let out: Vec<ColumnSpec> = []
+    for i in 0..s.columns.len() { out.push(s.columns[i]) }
+    out
+}
+
+pub fn column_title(c: Column) -> str {
+    match c {
+        .Pid => "PID"
+        .Cpu => "CPU"
+        .Memory => "Memory"
+        .Disk => "Disk"
+        .Gpu => "GPU"
+        .Threads => "Threads"
+        .Network => "Network"
+        .Trend => "Trend"
+    }
+}
+
+pub fn column_sort(c: Column) -> SortKey {
+    match c {
+        .Pid => .Pid
+        .Cpu => .Cpu
+        .Memory => .Memory
+        .Disk => .Disk
+        .Gpu => .Gpu
+        .Threads => .Threads
+        .Network => .Network
+        .Trend => .Cpu
+    }
+}
+
+pub fn toggle_column(mut s: State, c: Column) {
+    let all = columns(s)
+    for i in 0..all.len() {
+        if all[i].column == c { all[i].shown = !all[i].shown }
+    }
+    s.columns = move all
+}
+
+pub fn move_column_left(mut s: State, c: Column) {
+    let all = columns(s)
+    for i in 1..all.len() {
+        if all[i].column != c { continue }
+        let held = all[i - 1u64]
+        all[i - 1u64] = all[i]
+        all[i] = held
+        break
+    }
+    s.columns = move all
+}
+
+pub fn resize_column(mut s: State, c: Column, wider: bool) {
+    let all = columns(s)
+    for i in 0..all.len() {
+        if all[i].column != c { continue }
+        let next = if wider { all[i].width + 12.0 } else { all[i].width - 12.0 }
+        all[i].width = if next < COLUMN_MIN { COLUMN_MIN } else if next > COLUMN_MAX { COLUMN_MAX } else { next }
+    }
+    s.columns = move all
+}
+
+fn line_of(s: State, i: u64, depth: u32) -> Line {
+    Line {
+        index: i, depth, count: 1u64, cpu: s.rows[i].cpu, gpu: s.rows[i].gpu, memory: s.rows[i].memory,
+        disk: s.rows[i].disk, threads: s.rows[i].threads, net: s.rows[i].net,
+    }
+}
+
+fn group_open(s: State, name: str) -> bool {
+    for i in 0..s.open_groups.len() {
+        if s.open_groups[i] == name { return true }
+    }
+    false
+}
+
+fn by_figures(a: Line, b: Line, s: State) -> Ordering {
+    match s.sort {
+        .Name => std.text.ascii_lower_str(s.rows[a.index].name).cmp(std.text.ascii_lower_str(s.rows[b.index].name))
+        .Pid => s.rows[a.index].pid.cmp(s.rows[b.index].pid)
+        .Cpu => if a.cpu < b.cpu { .Less } else if a.cpu > b.cpu { .Greater } else { .Equal }
+        .Gpu => if a.gpu < b.gpu { .Less } else if a.gpu > b.gpu { .Greater } else { .Equal }
+        .Memory => a.memory.cmp(b.memory)
+        .Disk => a.disk.cmp(b.disk)
+        .Threads => a.threads.cmp(b.threads)
+        .Network => a.net.cmp(b.net)
+    }
+}
+
+/// Processes of one program gathered under one row, which opens to show them.
+fn grouped(s: State, order: Vec<u64>) -> Vec<Line> {
+    let heads: Vec<Line> = []
+    let members: Vec<Vec<u64>> = []
+    let at: Map<str, u64> = Map.new()
+    for i in order {
+        let key = std.text.ascii_lower_str(s.rows[i].name)
+        if at.lookup(key) is .Some(g) {
+            heads[g].count += 1u64
+            heads[g].cpu += s.rows[i].cpu
+            heads[g].gpu += s.rows[i].gpu
+            heads[g].memory += s.rows[i].memory
+            heads[g].disk += s.rows[i].disk
+            heads[g].threads += s.rows[i].threads
+            heads[g].net += s.rows[i].net
+            members[g].push(i)
+        } else {
+            at.insert(key, heads.len())
+            heads.push(line_of(s, i, 0u32))
+            members.push([i])
+        }
+    }
+    let ranked: Vec<u64> = []
+    for g in 0..heads.len() { ranked.push(g) }
+    ranked.sort_by { a, b =>
+        let first = by_figures(heads[a], heads[b], s)
+        if first is .Equal {
+            heads[a].index.cmp(heads[b].index)
+        } else if s.descending {
+            first.reverse()
+        } else {
+            first
+        }
+    }
+    let out: Vec<Line> = []
+    for g in ranked {
+        let h = heads[g]
+        out.push(Line {
+            index: h.index, depth: 0u32, count: h.count, cpu: h.cpu, gpu: h.gpu, memory: h.memory,
+            disk: h.disk, threads: h.threads, net: h.net,
+        })
+        if h.count > 1u64 && group_open(s, s.rows[h.index].name) {
+            for k in 0..members[g].len() { out.push(line_of(s, members[g][k], 1u32)) }
+        }
+    }
+    out
+}
+
+/// Each process under the one that started it, as far as both are shown.
+fn tree(s: State, order: Vec<u64>) -> Vec<Line> {
+    let place: Map<u32, u64> = Map.new()
+    for k in 0..order.len() { place.insert(s.rows[order[k]].pid, order[k]) }
+    let children: Map<u32, u64> = Map.new()
+    let lists: Vec<Vec<u64>> = []
+    let roots: Vec<u64> = []
+    for i in order {
+        let parent = s.rows[i].parent
+        let linked = if place.lookup(parent) is .Some(j) {
+            // A child is younger than its parent; anything else is a reused PID.
+            s.rows[i].created > s.rows[j].created
+        } else { false }
+        if !linked {
+            roots.push(i)
+        } else if children.lookup(parent) is .Some(slot) {
+            lists[slot].push(i)
+        } else {
+            children.insert(parent, lists.len())
+            lists.push([i])
+        }
+    }
+    let out: Vec<Line> = []
+    // A stack of (row, depth), pushed in reverse so siblings come out in order.
+    let stack: Vec<(u64, u32)> = []
+    for k in 0..roots.len() { stack.push((roots[roots.len() - 1u64 - k], 0u32)) }
+    while !stack.is_empty() {
+        let (i, depth) = stack.pop() catch { std.NotFound { .. } => (0u64, 0u32) }
+        out.push(line_of(s, i, depth))
+        if children.lookup(s.rows[i].pid) is .Some(slot) {
+            let n = lists[slot].len()
+            for k in 0..n { stack.push((lists[slot][n - 1u64 - k], depth + 1u32)) }
+        }
+    }
+    out
+}
+
+/// The table's rows, top to bottom, for the chosen layout.
+pub fn table(s: State) -> Vec<Line> {
+    let order = visible(s)
+    match s.mode {
+        .List => {
+            let out: Vec<Line> = []
+            for i in order { out.push(line_of(s, i, 0u32)) }
+            out
+        }
+        .Grouped => grouped(s, order)
+        .Tree => tree(s, order)
+    }
+}
+
+pub fn is_marked(s: State, pid: u32) -> bool {
+    for i in 0..s.marked.len() {
+        if s.marked[i].pid == pid { return true }
+    }
+    false
+}
+
+/// Marks or unmarks a process. The creation time is kept so a reused PID is never ended.
+pub fn toggle_mark(mut s: State, pid: u32) {
+    let kept: Vec<Target> = []
+    for i in 0..s.marked.len() {
+        if s.marked[i].pid != pid { kept.push(s.marked[i]) }
+    }
+    if kept.len() == s.marked.len() {
+        if row_of(s, pid) is .Some(i) { kept.push(Target { pid, created: s.rows[i].created, tree: false }) }
+    }
+    s.marked = move kept
+}
+
+pub fn toggle_group(mut s: State, move name: str) {
+    let kept: Vec<str> = []
+    for i in 0..s.open_groups.len() {
+        if s.open_groups[i] != name { kept.push(s.open_groups[i].clone()) }
+    }
+    if kept.len() == s.open_groups.len() { kept.push(move name) }
+    s.open_groups = move kept
+}

@@ -1,0 +1,280 @@
+namespace taskman
+
+// The Devices page: how the hardware is doing, its classes, and one device with its driver.
+
+const INSPECTOR_W: f32 = 332.0
+const HALF_W: f32 = 149.0
+const WHOLE_W: f32 = 304.0
+const BAR_W: f32 = 640.0
+const DEVICE_H: f32 = 32.0
+const CLASS_H: f32 = 34.0
+
+fn or_unknown(text: str) -> str {
+    if text.is_empty() { "Not reported" } else { text.clone() }
+}
+
+/// A short status on a tint of its own colour.
+fn pill(mut v: ui.View<Msg>, key: str, label: str, rgb: u32, p: Pal) {
+    let back = v.style(ui.Style { bg: .Some(tint(rgb, 0.16)), radius: 10.0, pad: ui.Insets.xy(9.0, 3.0) })
+    let text = ink(mut v, p.text, 12.0, FACE_UI_SEMI)
+    let dot = ink(mut v, rgb, 12.0, FACE_UI_BOLD)
+    v.row(key, ui.Box { w: .Hug, align: .Center, gap: 6.0, style: back }) { mut v =>
+        v.text("dot", "\u{25CF}", dot)
+        v.text("label", label, text)
+    }
+}
+
+fn section(mut v: ui.View<Msg>, p: Pal, key: str, title: str) {
+    let rule = v.style(ui.Style { bg: .Some(hex(p.line)) })
+    let head = ink(mut v, p.text, 12.5, FACE_UI_BOLD)
+    v.col(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.row("rule", ui.Box { h: .Fixed(1.0), style: rule }) { mut _v => }
+        v.text("title", title, head)
+    }
+}
+
+fn header(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let title = ink(mut v, p.text, 20.0, FACE_UI_BOLD)
+    let quiet = ink(mut v, p.muted, 12.5, FACE_UI)
+    let broken = problem_count(s)
+    v.row("header", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.text("title", "Devices", title)
+        if broken == 0u64 {
+            pill(mut v, "health", "All working", p.mem, p)
+        } else {
+            pill(mut v, "health", "${broken} need attention", p.danger, p)
+        }
+        v.text("count", "${s.devices.len()} devices", quiet)
+        v.space()
+        button(mut v, p, "check", "Check updates", 120.0, p.text, p.raised, .CheckDrivers)
+        button(mut v, p, "all", "Update drivers", 132.0, p.bg, p.cpu, .AskUpdate(""))
+    }
+    v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        search_field(mut v, s, "Search devices by name, class or hardware id")
+        toggle(mut v, p, "broken", "Problems only", 112.0, s.problems_only, .ProblemsOnly)
+        toggle(mut v, p, "hidden", "Show hidden", 104.0, s.hidden_devices, .ShowHidden)
+        button(mut v, p, "scan", "Scan for changes", 132.0, p.text, p.raised, .ScanHardware)
+    }
+}
+
+/// The driver job: what it is doing, how far it is, and each driver's state.
+fn update_card(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let card = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let body = ink(mut v, p.text, 13.0, FACE_UI_SEMI)
+    let figure = number(mut v, p.text, 15.0)
+    let dim = ink(mut v, p.muted, 12.5, FACE_UI)
+    let track = v.style(ui.Style { bg: .Some(hex(p.raised)), radius: 3.0 })
+    let fill = v.style(ui.Style { bg: .Some(hex(p.cpu)), radius: 3.0 })
+    v.col("job", ui.Box { gap: 8.0, style: card }) { mut v =>
+        v.row("top", ui.Box { align: .Center, gap: 10.0 }) { mut v =>
+            v.text_box("phase", s.job.phase, .Fill, .Hug, body)
+            v.text_box("pc", "${s.job.percent}%", .Fixed(52.0), .Hug, figure)
+            if !s.job_running { button(mut v, p, "close", "Close", 70.0, p.text, p.raised, .CloseUpdates) }
+        }
+        v.row("track", ui.Box { w: .Fixed(BAR_W), h: .Fixed(6.0), style: track }) { mut v =>
+            if s.job.percent > 0u32 {
+                v.row("fill", ui.Box { w: .Fixed(BAR_W * s.job.percent.to_f32() / 100.0), h: .Fixed(6.0), style: fill }) { mut _v => }
+            }
+        }
+        if !s.job.items.is_empty() {
+            v.scroll("items", ui.Box { h: .Fixed(84.0), gap: 3.0 }) { mut v =>
+                for k in 0..s.job.items.len() {
+                    v.row_at("item", k, ui.Box { gap: 10.0 }) { mut v =>
+                        v.text_box("state", s.job.items[k].state, .Fixed(96.0), .Hug, dim)
+                        v.text_box("name", s.job.items[k].name, .Fill, .Hug, dim)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn device_row(mut v: ui.View<Msg>, s: State, i: u64) {
+    let p = palette(s.dark)
+    let picked = s.devices[i].id == s.device_id
+    let broken = s.devices[i].problem != 0u32
+    let row = row_style(mut v, p, picked)
+    let label = ink(mut v, if !s.devices[i].present { p.muted } else { p.text }, 13.0, if picked { FACE_UI_SEMI } else { FACE_UI })
+    let note = ink(mut v, if broken { p.danger } else { p.muted }, 12.0, FACE_UI)
+    let mark = v.style(ui.Style { bg: .Some(if picked { hex(p.cpu) } else { tint(p.cpu, 0.0) }), radius: 2.0 })
+    v.row_at("dev", i, ui.Box { h: .Fixed(DEVICE_H), align: .Center, gap: 8.0, style: row, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+        v.row("mark", ui.Box { w: .Fixed(3.0), h: .Fixed(18.0), style: mark }) { mut _v => }
+        v.row("indent", ui.Box { w: .Fixed(12.0), h: .Fixed(1.0) }) { mut _v => }
+        icon_slot(mut v, device_art(s, s.devices[i].art))
+        v.text_box("n", s.devices[i].name, .Fill, .Hug, label)
+        if broken || !s.devices[i].present {
+            v.text("s", problem_text(s.devices[i].problem, s.devices[i].present), note)
+        }
+    }
+    v.on_click(.PickDevice(s.devices[i].id.clone()))
+}
+
+fn class_list(mut v: ui.View<Msg>, s: State, groups: Vec<DeviceGroup>) {
+    let p = palette(s.dark)
+    let empty = ink(mut v, p.muted, 13.0, FACE_UI)
+    v.scroll("tree", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        if groups.is_empty() {
+            v.text("empty", if s.problems_only { "Nothing needs attention." } else { "No device matches the search." }, empty)
+        }
+        for g in 0..groups.len() {
+            let open = class_open(s, groups[g])
+            let base = row_style(mut v, p, false)
+            let name = ink(mut v, p.text, 13.0, FACE_UI_SEMI)
+            let chevron = ink(mut v, p.muted, 12.0, FACE_UI)
+            let count = number(mut v, p.muted, 12.0)
+            let mark = if open { "\u{25BE}" } else { "\u{25B8}" }
+            v.row_at("class", g, ui.Box { h: .Fixed(CLASS_H), align: .Center, gap: 8.0, style: base, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                v.text_box("m", mark, .Fixed(12.0), .Hug, chevron)
+                icon_slot(mut v, device_art(s, s.devices[groups[g].members[0u64]].art))
+                v.text_box("n", groups[g].name, .Fill, .Hug, name)
+                if groups[g].problems > 0u64 { pill(mut v, "bad", "${groups[g].problems}", p.danger, p) }
+                v.text_box("c", "${groups[g].members.len()}", .Fixed(36.0), .Hug, count)
+            }
+            v.on_click(.ToggleClass(groups[g].name.clone()))
+            if !open { continue }
+            for i in groups[g].members { device_row(mut v, s, i) }
+        }
+    }
+}
+
+/// Shown while no device is chosen, so the page does not shift when one is.
+fn inspector_hint(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let card = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let title = ink(mut v, p.text, 14.0, FACE_UI_SEMI)
+    let quiet = ink(mut v, p.muted, 12.5, FACE_UI)
+    v.col("hint", ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, gap: 8.0, style: card }) { mut v =>
+        v.text("title", "No device selected", title)
+        v.text_box("a", "Open a class, then choose a device", .Fill, .Hug, quiet)
+        v.text_box("b", "to see its driver and what you can do.", .Fill, .Hug, quiet)
+    }
+}
+
+fn inspector(mut v: ui.View<Msg>, s: State, i: u64) {
+    let p = palette(s.dark)
+    let card = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(14.0) })
+    let title = ink(mut v, p.text, 15.0, FACE_UI_BOLD)
+    let quiet = ink(mut v, p.muted, 12.0, FACE_UI)
+    let d = s.devices[i]
+    v.scroll("device-panel", ui.Box { w: .Fixed(INSPECTOR_W), h: .Fill, gap: 10.0, style: card }) { mut v =>
+        v.row("name", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            icon_slot(mut v, device_art(s, d.art))
+            v.text_box("t", d.name, .Fill, .Hug, title)
+        }
+        pill(mut v, "state", problem_text(d.problem, d.present), if d.problem != 0u32 { p.danger } else if !d.present { p.muted } else { p.mem }, p)
+        button(mut v, p, "auto", "Update driver", WHOLE_W, p.bg, p.cpu, .AskUpdate(d.hardware_id.clone()))
+
+        section(mut v, p, "drv-h", "Driver")
+        fact(mut v, p, "p-provider", "Provider", or_unknown(d.provider))
+        fact(mut v, p, "p-version", "Version", or_unknown(d.version))
+        fact(mut v, p, "p-date", "Date", or_unknown(d.date))
+        fact(mut v, p, "p-inf", "File", or_unknown(d.inf))
+        v.row("b1", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, p, "back", "Roll back", HALF_W, p.text, p.raised, .AskDevice(.RollBack))
+            button(mut v, p, "wu", "Windows Update", HALF_W, p.text, p.raised, .WindowsUpdate)
+        }
+
+        section(mut v, p, "act-h", "This device")
+        v.row("b2", ui.Box { gap: 6.0 }) { mut v =>
+            if d.problem == 22u32 {
+                button(mut v, p, "on", "Enable", HALF_W, p.text, p.raised, .EnableDevice)
+            } else {
+                button(mut v, p, "off", "Disable", HALF_W, if d.can_disable { p.danger } else { p.muted }, p.raised, .AskDevice(.Disable))
+            }
+            button(mut v, p, "remove", "Uninstall", HALF_W, if removable(d) { p.danger } else { p.muted }, p.raised, .AskDevice(.Uninstall))
+        }
+        if !s.admin {
+            v.text("why", "Changing devices needs administrator rights.", quiet)
+            button(mut v, p, "elevate-dev", "Restart as admin", WHOLE_W, p.text, p.raised, .Elevate)
+        }
+
+        section(mut v, p, "up-h", "Install from a file")
+        let field = field_style(mut v, p)
+        v.field("inf", "Full path of an .inf file", s.inf_path,
+            ui.FieldSpec { w: .Fixed(WHOLE_W), style: field }, { move q => Msg.InfText(move q) })
+        button(mut v, p, "install", "Install driver", WHOLE_W, p.text, p.raised, .InstallInf)
+
+        section(mut v, p, "id-h", "Details")
+        fact(mut v, p, "p-class", "Class", d.class_name.clone())
+        fact(mut v, p, "p-maker", "Maker", or_unknown(d.maker))
+        fact(mut v, p, "p-where", "Location", or_unknown(d.location))
+        fact(mut v, p, "p-service", "Service", or_unknown(d.service))
+        fact(mut v, p, "p-hw", "Hardware", or_unknown(d.hardware_id))
+        fact(mut v, p, "p-id", "Instance", d.id.clone())
+    }
+}
+
+fn device_confirm(mut v: ui.View<Msg>, s: State, action: DeviceAction) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), border: .Some(hex(p.danger)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+    let body = ink(mut v, p.text, 13.0, FACE_UI)
+    let name = if device_at(s, s.device_id) is .Some(i) { s.devices[i].name.clone() } else { "this device" }
+    let (ask, yes) = match action {
+        .Disable => ("Disable ${name}? It stops working until you enable it again.", "Disable")
+        .Uninstall => ("Uninstall ${name}? Windows may add it again at the next scan or restart.", "Uninstall")
+        .RollBack => ("Roll ${name} back to the driver it had before?", "Roll back")
+    }
+    v.row("dev-confirm", ui.Box { align: .Center, gap: 10.0, style: bar }) { mut v =>
+        v.text_box("ask", ask, .Fill, .Hug, body)
+        button(mut v, p, "no", "Keep it", 90.0, p.text, p.raised, .Cancel)
+        button(mut v, p, "yes", yes, 116.0, p.bg, p.danger, .ConfirmDevice)
+    }
+}
+
+fn update_confirm(mut v: ui.View<Msg>, s: State, id: str) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), border: .Some(hex(p.cpu)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+    let body = ink(mut v, p.text, 13.0, FACE_UI)
+    let what = if id.is_empty() { "every driver update" } else { "this device's driver update" }
+    let ask = if s.admin {
+        "Download and install ${what} from Windows Update and accept the license terms? The screen or a device may drop out briefly."
+    } else {
+        "Installing drivers needs administrator rights."
+    }
+    v.row("update-confirm", ui.Box { align: .Center, gap: 10.0, style: bar }) { mut v =>
+        v.text_box("ask", ask, .Fill, .Hug, body)
+        button(mut v, p, "no", "Not now", 90.0, p.text, p.raised, .CloseUpdates)
+        if s.admin {
+            button(mut v, p, "yes", "Install", 100.0, p.bg, p.cpu, .ConfirmUpdate)
+        } else {
+            button(mut v, p, "admin", "Restart as admin", 140.0, p.text, p.raised, .Elevate)
+        }
+    }
+}
+
+/// Classes with something wrong lead; each half keeps its name order.
+fn troubled_first(move groups: Vec<DeviceGroup>) -> Vec<DeviceGroup> {
+    let order: Vec<u64> = []
+    for g in 0..groups.len() { order.push(g) }
+    order.sort_by { a, b =>
+        let x: u32 = if groups[a].problems > 0u64 { 0u32 } else { 1u32 }
+        let y: u32 = if groups[b].problems > 0u64 { 0u32 } else { 1u32 }
+        if x == y { a.cmp(b) } else { x.cmp(y) }
+    }
+    let out: Vec<DeviceGroup> = []
+    for g in order {
+        let members: Vec<u64> = []
+        for i in groups[g].members { members.push(i) }
+        out.push(DeviceGroup { name: groups[g].name.clone(), members, problems: groups[g].problems })
+    }
+    out
+}
+
+pub fn devices_page(mut v: ui.View<Msg>, s: State) {
+    let groups = troubled_first(device_groups(s))
+    header(mut v, s)
+    if s.job_shown { update_card(mut v, s) }
+    v.row("body", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        class_list(mut v, s, groups)
+        if device_at(s, s.device_id) is .Some(i) { inspector(mut v, s, i) } else { inspector_hint(mut v, s) }
+    }
+    if s.update_ask is .Some(id) {
+        update_confirm(mut v, s, id)
+    } else if s.device_ask is .Some(action) {
+        device_confirm(mut v, s, action)
+    } else {
+        status_bar(mut v, s, "Red marks a device Windows cannot use. Click a class to open it.")
+    }
+}

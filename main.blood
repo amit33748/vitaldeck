@@ -1,0 +1,114 @@
+namespace taskman
+
+const TITLE: str = "Task Manager"
+
+/// Cal Sans Text UI, loaded from the `fonts` folder beside the program.
+pub const FACE_UI: u8 = 16u8
+pub const FACE_UI_SEMI: u8 = 17u8
+pub const FACE_UI_BOLD: u8 = 18u8
+
+/// The folder holding the running program, ending in a backslash.
+fn program_folder() -> str needs { ShellSys } {
+    let buf = units(1024u64)
+    if ShellSys.own_path(0u64, mut buf, 1024u32) == 0u32 { return "" }
+    let path = wide_units(buf.view_of())
+    let bytes: [u8] = path
+    let end = bytes.len()
+    while end > 0u64 && bytes[end - 1u64] != '\\' { end -= 1u64 }
+    std.text.from_utf8_lossy(bytes[0u64..end])
+}
+
+fn shell(s: State, mut sh: ui.app.Shell<ui.app.Main, Msg>) {
+    sh.window_with(ui.app.MAIN, TITLE, ui.app.WindowSpec {
+        kind: .Standard {
+            initial_size: ui.Size { w: 1280.0, h: 800.0 },
+            min: .Some(ui.Size { w: 1080.0, h: 640.0 }),
+        },
+        capacity: 32768u64,
+        theme: if s.dark { .Dark } else { .Light },
+    })
+    // One timer per speed, so changing speed swaps timers.
+    match s.speed {
+        .High => sh.every("fast", std.time.millis(500), .Tick)
+        .Normal => sh.every("normal", std.time.seconds(1), .Tick)
+        .Low => sh.every("slow", std.time.seconds(4), .Tick)
+        .Paused => {}
+    }
+    // Driver progress keeps moving even while the figures are paused.
+    if s.job_running { sh.every("drivers", std.time.seconds(1), .JobTick) }
+}
+
+/// Puts the icon stored in this program file on its own window, and so on the taskbar.
+/// False while the window is not up yet.
+fn set_window_icon() -> bool needs { IconSys, TaskSys, ShellSys } {
+    let pid = ShellSys.own_pid()
+    let w = TaskSys.next_window(0u64, 0u64, 0u64, 0u64)
+    let seen: u64 = 0u64
+    while w != 0u64 && seen < 4096u64 {
+        seen += 1u64
+        let owner: u32 = 0u32
+        let _ = TaskSys.window_pid(w, mut owner)
+        if owner == pid && TaskSys.window_visible(w) != 0i32 {
+            let path = units(1024u64)
+            let large: u64 = 0u64
+            let small: u64 = 0u64
+            if ShellSys.own_path(0u64, mut path, 1024u32) > 0u32 {
+                let _ = IconSys.extract(path.view_of(), 0i32, mut large, mut small, 1u32)
+            }
+            // WM_SETICON: 0 is the title bar, 1 the taskbar. The window keeps these handles.
+            if small != 0u64 { let _ = IconSys.send(w, 0x80u32, 0u64, small) }
+            if large != 0u64 { let _ = IconSys.send(w, 0x80u32, 1u64, large) }
+            return true
+        }
+        w = TaskSys.next_window(0u64, w, 0u64, 0u64)
+    }
+    false
+}
+
+/// Sends icons read since the last frame to the window.
+fn upload_icons(mut r: ui.app.Runner<ui.app.Main, Msg>, mut state: State) needs { ui.WindowHost } {
+    if state.pixels.is_empty() { return }
+    let ids: Vec<u32> = []
+    let shown = r.with_window(ui.app.MAIN, { mut w =>
+        for i in 0..state.pixels.len() {
+            ids.push(w.upload_image(state.pixels[i].rgba.view_of(), ICON_SIDE, ICON_SIDE).raw)
+        }
+    })
+    if !shown { return }
+    for i in 0..ids.len() {
+        state.icons.insert(state.pixels[i].path.clone(), ids[i])
+    }
+    state.pixels = []
+    assign_icons(mut state)
+}
+
+pub fn main() -> u8 {
+    provide { MemSys, TaskSys, ShellSys, SvcSys, RegSys, PdhSys, IconSys, HwSys, DumpSys, PnpSys, UseSys, NetSys, std.sys.Host, ui.WindowHost } {
+        let state = State {}
+        start(mut state)
+        let r = ui.app.Runner.open<ui.app.Main, Msg>()
+        defer r.close()
+        let fonts = "${program_folder()}fonts\\CalSansTextUI-"
+        r.font(FACE_UI, "${fonts}Regular.ttf")
+        r.font(FACE_UI_SEMI, "${fonts}SemiBold.ttf", 2u8)
+        r.font(FACE_UI_BOLD, "${fonts}Bold.ttf", 3u8)
+        let floating = false
+        let dressed = false
+        while r.next(
+            mut state,
+            { s, mut sh => shell(s, mut sh) },
+            { _id, s, mut v => draw(s, mut v) },
+            { mut s, move msg, mut _cmds => apply(mut s, move msg) },
+        ) {
+            if state.quit { r.request_quit() }
+            if !dressed { dressed = set_window_icon() }
+            upload_icons(mut r, mut state)
+            if state.on_top != floating {
+                floating = state.on_top
+                let level: ui.WindowLevel = if floating { .Floating } else { .Normal }
+                let _ = r.with_window(ui.app.MAIN, { mut w => let _ = w.set_window_level(level) })
+            }
+        }
+        if r.open_error_count() > 0u64 { 2u8 } else { 0u8 }
+    }
+}

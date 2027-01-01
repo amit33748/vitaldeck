@@ -1,0 +1,153 @@
+namespace taskman
+
+// These run against the real machine. The action test only touches a ping it starts itself.
+
+const MARK: str = "127.0.0.77"
+
+fn find_marked(s: Sample) -> Option<u64> needs { TaskSys, MemSys } {
+    for i in 0..s.procs.len() {
+        if std.text.ascii_lower_str(s.procs[i].name) == "ping.exe" && detail_of(s.procs[i].pid).command.contains(MARK) {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+test "the machine reports processes, memory and devices" {
+    provide { MemSys, TaskSys, ShellSys, SvcSys, RegSys, PdhSys } {
+        let sample = take_sample()
+        assert sample.procs.len() > 20u64
+        assert sample.mem_total > sample.mem_avail
+        let services = list_services()
+        assert services.len() > 20u64
+        assert !services[0].name.is_empty()
+        let _ = list_startup()
+        let counters = open_counters()
+        // Rate counters are empty until some time has passed since the first collection.
+        let devices = read_devices(counters)
+        for _attempt in 0..500u64 {
+            if !devices.cores.is_empty() { break }
+            devices = read_devices(counters)
+        }
+        assert !devices.cores.is_empty()
+        assert !devices.disk_idle.is_empty()
+        assert !reg_text(HKLM, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "ProcessorNameString").is_empty()
+    }
+}
+
+test "actions work on a process this test starts" {
+    provide { MemSys, TaskSys, ShellSys } {
+        assert run_task("ping.exe -n 40 ${MARK}", false)
+        let sample = take_sample()
+        let found_at = find_marked(sample)
+        assert found_at is .Some(_)
+        let .Some(i) = found_at else { return }
+        let pid = sample.procs[i].pid
+        let born = sample.procs[i].created
+
+        let detail = detail_of(pid)
+        assert std.text.ascii_lower_str(detail.path).contains("ping.exe")
+        assert !detail.user.is_empty()
+        assert detail.priority == PRIORITY_NORMAL
+
+        assert suspend_process(pid, born, true)
+        let paused = take_sample()
+        let .Some(j) = find_marked(paused) else { assert false; return }
+        assert paused.procs[j].suspended
+        assert suspend_process(pid, born, false)
+
+        assert set_priority(pid, born, PRIORITY_BELOW)
+        assert detail_of(pid).priority == PRIORITY_BELOW
+        assert set_efficiency(pid, born, true)
+        assert set_efficiency(pid, born, false)
+        assert set_process_affinity(pid, born, 1u64)
+        assert detail_of(pid).affinity == 1u64
+
+        // A stale creation time must be refused.
+        assert !end_process(pid, born + 1u64)
+        assert end_process(pid, born)
+    }
+}
+
+// Only asks. Nothing here tries to end a system process.
+test "Windows' critical processes are recognised" {
+    provide { MemSys, TaskSys, ShellSys } {
+        let sample = take_sample()
+        let seen: u64 = 0u64
+        for i in 0..sample.procs.len() {
+            let name = std.text.ascii_lower_str(sample.procs[i].name)
+            if name == "csrss.exe" || name == "wininit.exe" {
+                assert is_critical(sample.procs[i].pid, sample.procs[i].name)
+                seen += 1u64
+            }
+        }
+        assert seen >= 2u64
+        assert !is_critical(ShellSys.own_pid(), "taskman.exe")
+    }
+}
+
+test "disks and network adapters describe themselves" {
+    provide { MemSys, RegSys, HwSys, TaskSys } {
+        let drive = disk_info(0u32)
+        assert !drive.model.is_empty()
+        assert drive.size > 1000000000u64
+        let adapters = net_info()
+        let addressed = false
+        for i in 0..adapters.len() {
+            if !adapters[i].ipv4.is_empty() { addressed = true }
+        }
+        assert addressed
+        let cards = gpu_cards()
+        assert !driver_version(cards[0u64].name).is_empty()
+    }
+}
+
+// Reads only. Nothing here changes a device.
+test "devices are listed with classes and drivers" {
+    provide { MemSys, RegSys, HwSys, PnpSys } {
+        let devices = list_devices(false)
+        assert devices.len() > 30u64
+        let with_driver: u64 = 0u64
+        let disableable: u64 = 0u64
+        for i in 0..devices.len() {
+            assert !devices[i].id.is_empty() && !devices[i].name.is_empty() && !devices[i].class_name.is_empty()
+            if !devices[i].version.is_empty() { with_driver += 1u64 }
+            if devices[i].can_disable { disableable += 1u64 }
+        }
+        assert with_driver > 20u64
+        assert disableable > 0u64
+        assert list_devices(true).len() >= devices.len()
+        let screens = false
+        let unclassed: u64 = 0u64
+        for i in 0..devices.len() {
+            if devices[i].class_name == "Display adapters" { screens = true }
+            if devices[i].class_name == "Other devices" { unclassed += 1u64 }
+        }
+        assert screens
+        assert unclassed < devices.len() / 2u64
+    }
+}
+
+test "icons, hardware facts and the theme setting read from the real machine" {
+    provide { MemSys, RegSys, HwSys, IconSys, TaskSys, ShellSys } {
+        let icon = icon_pixels(expand_env("%SystemRoot%\\System32\\notepad.exe"), 0i32)
+        assert icon.len() == ICON_SIDE * ICON_SIDE * 4u64
+        let cpu = cpu_info()
+        assert cpu.cores > 0u32
+        assert cpu.sockets > 0u32
+        assert cpu.l2 > 0u64
+        let memory = mem_info()
+        assert memory.installed > 0u64
+        assert memory.slots_used > 0u32
+        let (total, free) = drive_space("C:")
+        assert total > free
+        let cards = gpu_cards()
+        read_thermals(mut cards)
+        for i in 0..cards.len() {
+            assert !cards[i].name.is_empty()
+            assert cards[i].celsius < 150.0
+        }
+        let _ = system_uses_light()
+        assert path_of(0u32).is_empty()
+    }
+}

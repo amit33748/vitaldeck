@@ -1,0 +1,22 @@
+namespace taskman
+
+// A memory dump of one process, for debugging a hang or crash.
+
+pub shareable extern service DumpSys {
+    fn create_file(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn minidump(process: u64, pid: u32, file: u64, kind: u32, exception: u64, user: u64, callback: u64) -> i32 = "MiniDumpWriteDump";
+}
+
+pub fn write_dump(pid: u32, created: u64, path: str) -> bool needs { DumpSys, TaskSys } {
+    // PROCESS_QUERY_INFORMATION | PROCESS_VM_READ
+    let h = open_checked(0x0410u32, pid, created)
+    if h == 0u64 { return false }
+    defer { let _ = TaskSys.close(h) }
+    let p = wz(path)
+    // GENERIC_WRITE, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL
+    let file = DumpSys.create_file(p.view_of(), 0x4000_0000u32, 0u32, 0u64, 2u32, 0x80u32, 0u64)
+    if file == 0xFFFF_FFFF_FFFF_FFFFu64 { return false }
+    defer { let _ = TaskSys.close(file) }
+    // MiniDumpWithDataSegs | MiniDumpWithHandleData
+    DumpSys.minidump(h, pid, file, 0x0005u32, 0u64, 0u64, 0u64) != 0i32
+}

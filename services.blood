@@ -1,0 +1,102 @@
+namespace taskman
+
+// Windows services: list, start and stop.
+
+pub shareable extern service SvcSys {
+    fn open_manager(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn enum_services(scm: u64, level: u32, kind: u32, state: u32, buf: u64, size: u32, mut need: u32, mut count: u32, mut resume: u32, group: u64) -> i32 = "EnumServicesStatusExW";
+    fn open_service(scm: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn start_service(svc: u64, argc: u32, argv: u64) -> i32 = "StartServiceW";
+    fn control(svc: u64, code: u32, status: u64) -> i32 = "ControlService";
+    fn close_service(h: u64) -> i32 = "CloseServiceHandle";
+}
+
+pub struct ServiceRow {
+    pub name: str
+    pub title: str
+    /// SERVICE_STOPPED = 1, START_PENDING = 2, STOP_PENDING = 3, RUNNING = 4, PAUSED = 7.
+    pub state: u32
+    pub pid: u32
+    /// The svchost group, empty for a service with its own program.
+    pub group: str
+}
+
+/// The name after `-k` on a shared host's command line.
+pub fn group_of(command: str) -> str {
+    let b: [u8] = command
+    let n = b.len()
+    for i in 0..n {
+        if i + 4u64 > n || b[i] != ' ' || b[i + 1u64] != '-' || (b[i + 2u64] != 'k' && b[i + 2u64] != 'K') || b[i + 3u64] != ' ' { continue }
+        let from = i + 4u64
+        let to = from
+        while to < n && b[to] != ' ' { to += 1u64 }
+        return std.text.from_utf8_lossy(b[from..to])
+    }
+    ""
+}
+
+const ENUM_RECORD: u64 = 56u64
+
+pub fn service_state(state: u32) -> str {
+    match state {
+        1u32 => "Stopped"
+        2u32 => "Starting"
+        3u32 => "Stopping"
+        4u32 => "Running"
+        7u32 => "Paused"
+        _ => "Changing"
+    }
+}
+
+pub fn list_services() -> Vec<ServiceRow> needs { SvcSys, MemSys, RegSys } {
+    let out: Vec<ServiceRow> = []
+    // SC_MANAGER_CONNECT | SC_MANAGER_ENUMERATE_SERVICE
+    let scm = SvcSys.open_manager(0u64, 0u64, 0x0005u32)
+    if scm == 0u64 { return out }
+    defer { let _ = SvcSys.close_service(scm) }
+    let cap: u64 = 262144u64
+    let raw = mem_alloc(cap)
+    if raw == 0u64 { return out }
+    defer { mem_free(raw) }
+    let resume: u32 = 0u32
+    for _round in 0..16u64 {
+        let need: u32 = 0u32
+        let count: u32 = 0u32
+        // SERVICE_WIN32 = 0x30, SERVICE_STATE_ALL = 3. A partial result returns 0 with more to read.
+        let done = SvcSys.enum_services(scm, 0u32, 0x30u32, 3u32, raw, cap.to_u32(), mut need, mut count, mut resume, 0u64)
+        if count == 0u32 { break }
+        let block = mem_read(raw, cap)
+        let b = block.view_of()
+        for i in 0..count.to_u64() {
+            let at = i * ENUM_RECORD
+            let name = wide_ptr(b, raw, u64_at(b, at), 256u64)
+            let group = group_of(reg_text(HKLM, "SYSTEM\\CurrentControlSet\\Services\\${name}", "ImagePath"))
+            out.push(ServiceRow {
+                name,
+                group,
+                title: wide_ptr(b, raw, u64_at(b, at + 8u64), 256u64),
+                state: u32_at(b, at + 20u64),
+                pid: u32_at(b, at + 44u64),
+            })
+        }
+        if done != 0i32 { break }
+    }
+    out
+}
+
+/// Starts or stops a service. Windows refuses both without administrator rights.
+pub fn set_service(name: str, start: bool) -> bool needs { SvcSys, MemSys } {
+    let scm = SvcSys.open_manager(0u64, 0u64, 0x0001u32)
+    if scm == 0u64 { return false }
+    defer { let _ = SvcSys.close_service(scm) }
+    let n = wz(name)
+    // SERVICE_START = 0x10, SERVICE_STOP = 0x20
+    let svc = SvcSys.open_service(scm, n.view_of(), if start { 0x10u32 } else { 0x20u32 })
+    if svc == 0u64 { return false }
+    defer { let _ = SvcSys.close_service(svc) }
+    if start { return SvcSys.start_service(svc, 0u32, 0u64) != 0i32 }
+    let status = mem_alloc(64u64)
+    if status == 0u64 { return false }
+    defer { mem_free(status) }
+    SvcSys.control(svc, 1u32, status) != 0i32
+}

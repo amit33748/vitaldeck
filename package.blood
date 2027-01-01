@@ -1,0 +1,43 @@
+Package {
+    name: "taskman"
+    version: "0.3.0"
+    entry: "taskman.main"
+    deps: [
+        Dep { name: "motion", source: .Blood },
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] },
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true },
+    ]
+    ffi: Ffi {
+        symbols: [
+            "GetProcessHeap", "HeapAlloc", "HeapFree", "memcpy",
+            "NtQuerySystemInformation", "NtQueryInformationProcess", "NtSuspendProcess", "NtResumeProcess",
+            "K32GetPerformanceInfo", "OpenProcess", "CloseHandle", "TerminateProcess", "GetProcessTimes",
+            "QueryFullProcessImageNameW", "GetPriorityClass", "SetPriorityClass", "SetProcessInformation",
+            "GetProcessAffinityMask", "SetProcessAffinityMask", "OpenProcessToken", "GetTokenInformation",
+            "LookupAccountSidW", "GetSystemTimes", "GetTickCount64", "FindWindowExW", "IsWindowVisible",
+            "GetWindow", "GetWindowTextW", "GetWindowThreadProcessId",
+            "ShellExecuteW", "SHObjectProperties", "IsUserAnAdmin", "ExpandEnvironmentStringsW",
+            "GetActiveProcessorCount", "GetModuleFileNameW", "GetCurrentProcessId",
+            "OpenSCManagerW", "EnumServicesStatusExW", "OpenServiceW", "StartServiceW", "ControlService",
+            "CloseServiceHandle",
+            "RegOpenKeyExW", "RegCreateKeyExW", "RegEnumValueW", "RegQueryValueExW", "RegSetValueExW",
+            "RegCloseKey", "FindFirstFileW", "FindNextFileW", "FindClose",
+            "PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData", "PdhGetFormattedCounterArrayW",
+            "ExtractIconExW", "DestroyIcon", "SendMessageW", "CreateCompatibleDC", "DeleteDC", "CreateDIBSection",
+            "SelectObject", "DeleteObject", "DrawIconEx",
+            "GetLogicalProcessorInformationEx", "GetSystemFirmwareTable", "GetPhysicallyInstalledSystemMemory",
+            "GetDiskFreeSpaceExW", "D3DKMTEnumAdapters2", "D3DKMTQueryAdapterInfo", "D3DKMTCloseAdapter", "memmove",
+            "CreateFileW", "MiniDumpWriteDump", "IsProcessCritical", "RtlMoveMemory",
+            "RmStartSession", "RmRegisterResources", "RmGetList", "RmEndSession",
+            "GetExtendedTcpTable", "SetPerTcpConnectionEStats", "GetPerTcpConnectionEStats",
+            "SetupDiGetClassDevsW", "SetupDiCreateDeviceInfoList", "SetupDiEnumDeviceInfo", "SetupDiOpenDeviceInfoW",
+            "SetupDiGetDeviceRegistryPropertyW", "SetupDiGetDeviceInstanceIdW", "SetupDiDestroyDeviceInfoList",
+            "CM_Get_DevNode_Status", "CM_Disable_DevNode", "CM_Enable_DevNode", "CM_Locate_DevNodeW",
+            "CM_Reenumerate_DevNode", "DiUninstallDevice", "DiRollbackDriver", "DiInstallDriverW", "DeviceIoControl", "GetAdaptersAddresses", "IsProcessorFeaturePresent",
+        ]
+        windows: Link {
+            libs: ["ntdll", "user32", "advapi32", "shell32", "pdh", "gdi32", "dbghelp", "iphlpapi", "setupapi", "cfgmgr32", "newdev", "rstrtmgr"]
+            ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"]
+        }
+    }
+}

@@ -1,0 +1,484 @@
+namespace taskman
+
+// The Performance page: a list of devices on the left, one of them in detail on the right.
+// Headings and figures are set in Cal Sans Text UI.
+
+const LIST_W: f32 = 228.0
+
+fn ghz(mhz: u32) -> str {
+    if mhz == 0u32 { "Not reported" } else { "${one_decimal(mhz.to_f32() / 1000.0)} GHz" }
+}
+
+fn celsius_text(c: f32) -> str {
+    if c <= 0.0 { "Not reported" } else { "${one_decimal(c)} C" }
+}
+
+fn link_text(bits: f32) -> str {
+    if bits >= 1000000000.0 { "${one_decimal(bits / 1000000000.0)} Gbps" } else { "${(bits / 1000000.0).to_u64()} Mbps" }
+}
+
+fn latest(values: Vec<f32>) -> f32 {
+    if values.is_empty() { 0.0 } else { values[values.len() - 1u64] }
+}
+
+fn peak(values: Vec<f32>) -> f32 {
+    let top: f32 = 1024.0
+    for i in 0..values.len() {
+        if values[i] > top { top = values[i] }
+    }
+    top * 1.15
+}
+
+/// Size and free space of the drives on a disk; the counter name reads like "0 C: D:".
+fn volumes_text(s: State, disk: str) -> str {
+    let bytes: [u8] = disk
+    let out = ""
+    for i in 1..bytes.len() {
+        if bytes[i] != ':' { continue }
+        let letter = std.text.from_utf8_lossy(bytes[(i - 1u64)..(i + 1u64)])
+        for k in 0..s.volumes.len() {
+            if s.volumes[k].letter == letter {
+                out = "${out}${letter} ${bytes_text(s.volumes[k].free)} free of ${bytes_text(s.volumes[k].total)}    "
+            }
+        }
+    }
+    out
+}
+
+/// One entry of the device list: a small graph, the name and the current figure.
+fn tile(mut v: ui.View<Msg>, p: Pal, key: u64, name: str, value: str, history: [f32], rgb: u32, top: f32, on: bool, device: Device, unit: u64) {
+    let back = v.style(ui.Style {
+        bg: .Some(hex(if on { p.raised } else { p.bg })),
+        hover_bg: .Some(hex(p.raised)),
+        border: .Some(hex(if on { rgb } else { p.line })),
+        border_w: 1.0,
+        radius: 8.0,
+        pad: ui.Insets.all(8.0),
+    })
+    let title = ink(mut v, p.text, 13.0, FACE_UI_SEMI)
+    let figure = ink(mut v, p.muted, 12.0, FACE_UI)
+    v.row_at("tile", key, ui.Box { h: .Fixed(58.0), align: .Center, gap: 10.0, style: back }) { mut v =>
+        chart(mut v, p, "spark", history, 56.0, 38.0, rgb, top, false, 60u64)
+        v.col("names", ui.Box { gap: 2.0 }) { mut v =>
+            v.text("n", name, title)
+            v.text("v", value, figure)
+        }
+    }
+    v.on_click(.Show(device, unit))
+}
+
+fn device_list(mut v: ui.View<Msg>, p: Pal, s: State) {
+    v.scroll("devices", ui.Box { w: .Fixed(LIST_W), h: .Fill, gap: 6.0 }) { mut v =>
+        let n: u64 = 0u64
+        tile(mut v, p, n, "CPU", "${one_decimal(s.cpu)}%  ${ghz(s.cpu_mhz)}", s.cpu_history.view_of(), p.cpu, 100.0, s.device == .Cpu, .Cpu, 0u64)
+        n += 1u64
+        tile(mut v, p, n, "Memory", "${one_decimal(percent(s.mem_used, s.mem_total))}%  of ${bytes_text(s.mem_total)}", s.mem_history.view_of(), p.mem, 100.0, s.device == .Memory, .Memory, 0u64)
+        for i in 0..s.disks.len() {
+            n += 1u64
+            let on = s.device == .Disk && s.unit == i
+            tile(mut v, p, n, "Disk ${s.disks[i].name}", "${one_decimal(latest(s.disks[i].values))}% active", s.disks[i].values.view_of(), p.disk, 100.0, on, .Disk, i)
+        }
+        for i in 0..s.nets.len() {
+            n += 1u64
+            let on = s.device == .Network && s.unit == i
+            tile(mut v, p, n, "Network ${i}", rate_text((s.nets[i].now + s.nets[i].other).to_u64()), s.nets[i].values.view_of(), p.net, peak(s.nets[i].values), on, .Network, i)
+        }
+        for i in 0..s.cards.len() {
+            n += 1u64
+            let on = s.device == .Gpu && s.unit == i
+            let warmth = if s.cards[i].celsius > 0.0 { "  ${celsius_text(s.cards[i].celsius)}" } else { "" }
+            tile(mut v, p, n, "GPU ${i}", "${one_decimal(s.cards[i].usage)}%${warmth}", s.cards[i].history.view_of(), p.gpu, 100.0, on, .Gpu, i)
+        }
+        n += 1u64
+        let hottest: f32 = 0.0
+        for i in 0..s.cards.len() {
+            if s.cards[i].celsius > hottest { hottest = s.cards[i].celsius }
+        }
+        let none: Vec<f32> = []
+        let processor = cpu_celsius(s.board.view_of())
+        let summary = if processor > 0.0 { "CPU ${one_decimal(processor)} C, GPU ${one_decimal(hottest)} C" } else { "GPU ${one_decimal(hottest)} C" }
+        tile(mut v, p, n, "Temperatures", summary, none.view_of(), p.danger, 100.0, s.device == .Thermal, .Thermal, 0u64)
+    }
+}
+
+fn heading(mut v: ui.View<Msg>, p: Pal, title: str, sub: str, value: str, rgb: u32) {
+    let big = ink(mut v, p.text, 26.0, FACE_UI_BOLD)
+    let quiet = ink(mut v, p.muted, 13.0, FACE_UI)
+    let hero = ink(mut v, rgb, 34.0, FACE_UI_BOLD)
+    v.row("heading", ui.Box { align: .Center, gap: 12.0 }) { mut v =>
+        v.col("names", ui.Box { w: .Fill, gap: 2.0 }) { mut v =>
+            v.text("t", title, big)
+            v.text("s", sub, quiet)
+        }
+        v.text("value", value, hero)
+    }
+}
+
+/// The main graph in a framed surface with its scale written around it.
+fn graph(mut v: ui.View<Msg>, p: Pal, key: str, caption: str, ceiling: str, history: [f32], rgb: u32, top: f32, w: f32, h: f32, span: u64) {
+    let frame = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let quiet = ink(mut v, p.muted, 11.5, FACE_UI)
+    v.col(key, ui.Box { gap: 6.0, style: frame }) { mut v =>
+        v.row("over", ui.Box {}) { mut v =>
+            v.text("c", caption, quiet)
+            v.space()
+            v.text("m", ceiling, quiet)
+        }
+        chart(mut v, p, "plot", history, w, h, rgb, top, true, span)
+        v.row("under", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+            v.text("a", "${span} samples ago", quiet)
+            v.space()
+            toggle(mut v, p, "m1", "1 min", 60.0, span == 60u64, .Span(60u64))
+            toggle(mut v, p, "m10", "10 min", 66.0, span == 600u64, .Span(600u64))
+            toggle(mut v, p, "h1", "1 hour", 66.0, span == HISTORY, .Span(HISTORY))
+            v.space()
+            v.text("b", "now", quiet)
+        }
+    }
+}
+
+/// A live figure.
+fn figure(mut v: ui.View<Msg>, p: Pal, key: str, label: str, value: str) {
+    let l = ink(mut v, p.muted, 12.0, FACE_UI)
+    let n = ink(mut v, p.text, 20.0, FACE_UI_SEMI)
+    v.col(key, ui.Box { w: .Fixed(136.0), gap: 2.0 }) { mut v =>
+        v.text("l", label, l)
+        v.text("v", value, n)
+    }
+}
+
+/// A fixed fact about the hardware.
+fn spec(mut v: ui.View<Msg>, p: Pal, key: str, label: str, value: str) {
+    let l = ink(mut v, p.muted, 12.5, FACE_UI)
+    let t = ink(mut v, p.text, 12.5, FACE_UI_SEMI)
+    v.row(key, ui.Box { w: .Fixed(264.0), h: .Fixed(22.0), align: .Center }) { mut v =>
+        v.text_box("l", label, .Fixed(132.0), .Hug, l)
+        v.text_box("v", value, .Fill, .Hug, t)
+    }
+}
+
+/// `amount` of the way from color `a` to color `b`, as an opaque color.
+fn blend(a: u32, b: u32, amount: f32) -> u32 {
+    let out: u32 = 0u32
+    for i in 0..3u32 {
+        let from = ((a >> (i * 8u32)) & 0xFFu32).to_f32()
+        let to = ((b >> (i * 8u32)) & 0xFFu32).to_f32()
+        out = out | ((from + (to - from) * amount).to_u64().to_u32() << (i * 8u32))
+    }
+    out
+}
+
+/// A filled rectangle shading from `top` at its upper edge to `foot` at its lower one.
+fn shade(mut c: ui.canvas.Ctx, x: f32, y: f32, w: f32, h: f32, top: u32, foot: u32) {
+    let a = ui.canvas.Pt { x, y }
+    let b = ui.canvas.Pt { x: x + w, y }
+    let d = ui.canvas.Pt { x: x + w, y: y + h }
+    let e = ui.canvas.Pt { x, y: y + h }
+    let upper = tint(top, 1.0)
+    let lower = tint(foot, 1.0)
+    c.tri(a, b, d, upper, upper, lower, 0u32)
+    c.tri(a, d, e, upper, lower, lower, 0u32)
+    // A hairline along the shared edge hides the seam between the two triangles.
+    c.line(a, d, ui.canvas.StrokeStyle { width: 1.0, ink: tint(blend(top, foot, 0.5), 1.0) })
+}
+
+const PER_CANVAS: u64 = 24u64
+
+// Load bands, the same in both themes. A meter's height carries the load too, so color is not
+// the only cue.
+const LOAD_LOW: u32 = 0x2E9E5B
+const LOAD_MEDIUM: u32 = 0xD4A017
+const LOAD_HIGH: u32 = 0xEE6C1F
+const LOAD_FULL: u32 = 0xD7362F
+
+fn load_color(percent: f32) -> u32 {
+    if percent >= 80.0 { LOAD_FULL } else if percent >= 50.0 { LOAD_HIGH } else if percent >= 20.0 { LOAD_MEDIUM } else { LOAD_LOW }
+}
+
+/// One entry of the color key: a swatch and the range it stands for.
+fn swatch(mut v: ui.View<Msg>, p: Pal, key: str, rgb: u32, label: str) {
+    let chip = v.style(ui.Style { bg: .Some(hex(rgb)), radius: 3.0 })
+    let quiet = ink(mut v, p.muted, 11.5, FACE_UI)
+    v.row(key, ui.Box { gap: 5.0, align: .Center }) { mut v =>
+        v.col("chip", ui.Box { w: .Fixed(10.0), h: .Fixed(10.0), style: chip }) { mut _v => }
+        v.text("t", label, quiet)
+    }
+}
+
+/// Every logical processor as a small level meter, all inside a `w` by `room` area. The height
+/// of the lit part and its color both follow the load.
+fn core_map(mut v: ui.View<Msg>, p: Pal, cores: [f32], w: f32, room: f32) {
+    let n = cores.len()
+    if n == 0u64 { return }
+    let gap: f32 = 4.0
+    // Start wide, and add columns until every row fits the height.
+    let cols: u64 = if n > 64u64 { 32u64 } else if n > 16u64 { 16u64 } else { n }
+    let rows = (n + cols - 1u64) / cols
+    for _step in 0..32u64 {
+        if room / rows.to_f32() - gap >= 12.0 { break }
+        cols += 8u64
+        rows = (n + cols - 1u64) / cols
+    }
+    let side = (w - gap * (cols - 1u64).to_f32()) / cols.to_f32()
+    let share = room / rows.to_f32() - gap
+    let tall: f32 = if share > 34.0 { 34.0 } else if share < 6.0 { 6.0 } else { share }
+    let busy: u64 = 0u64
+    for i in 0..n {
+        if cores[i] >= 50.0 { busy += 1u64 }
+    }
+    let frame = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(12.0) })
+    let quiet = ink(mut v, p.muted, 11.5, FACE_UI)
+    let groups = (cols + PER_CANVAS - 1u64) / PER_CANVAS
+    v.col("core-frame", ui.Box { gap: 8.0, style: frame }) { mut v =>
+        v.row("core-caption", ui.Box {}) { mut v =>
+            v.text("a", "${n} logical processors", quiet)
+            v.space()
+            v.text("b", "${busy} above 50% load", quiet)
+        }
+        v.row("core-key", ui.Box { gap: 14.0 }) { mut v =>
+            swatch(mut v, p, "low", LOAD_LOW, "under 20%")
+            swatch(mut v, p, "medium", LOAD_MEDIUM, "20 to 50%")
+            swatch(mut v, p, "high", LOAD_HIGH, "50 to 80%")
+            swatch(mut v, p, "full", LOAD_FULL, "80% and over")
+        }
+        v.col("core-map", ui.Box { gap }) { mut v =>
+            for row in 0..rows {
+                v.row_at("core-row", row, ui.Box { h: .Fixed(tall), gap }) { mut v =>
+                    // One canvas holds only so many triangles, so a row is drawn in pieces.
+                    for g in 0..groups {
+                        let first = g * PER_CANVAS
+                        let count: u64 = if cols - first > PER_CANVAS { PER_CANVAS } else { cols - first }
+                        let span = side * count.to_f32() + gap * (count - 1u64).to_f32()
+                        v.col_at("piece", g, ui.Box { w: .Fixed(span), h: .Fixed(tall) }) { mut v =>
+                            v.canvas("meters", ui.Size { w: span, h: tall }) { c, _t =>
+                                for k in 0..count {
+                                    let i = row * cols + first + k
+                                    if i >= n { break }
+                                    let x = (side + gap) * k.to_f32()
+                                    let load = (if cores[i] > 100.0 { 100.0 } else { cores[i] }) / 100.0
+                                    let hue = load_color(load * 100.0)
+                                    // The empty well is shaded as if sunk into the panel.
+                                    shade(mut c, x, 0.0, side, tall, blend(p.rail, hue, 0.30), blend(p.rail, hue, 0.14))
+                                    // An idle processor still shows a lit foot.
+                                    let lit: f32 = 3.0 + (tall - 3.0) * load
+                                    shade(mut c, x, tall - lit, side, lit, hue, hue)
+                                    c.line(ui.canvas.Pt { x, y: tall - lit }, ui.canvas.Pt { x: x + side, y: tall - lit },
+                                        ui.canvas.StrokeStyle { width: 2.0, ink: tint(blend(hue, p.text, 0.3), 1.0) })
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn cpu_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32) {
+    // What is left after the heading, figures and facts is shared by the graph and the map.
+    let spare = v.height() - (if s.run_open { 444.0 } else { 392.0 })
+    let h: f32 = if spare * 0.45 > 200.0 { 200.0 } else if spare * 0.45 < 70.0 { 70.0 } else { spare * 0.45 }
+    heading(mut v, p, "CPU", s.cpu_name, "${one_decimal(s.cpu)}%", p.cpu)
+    graph(mut v, p, "g", "Utilization", "100%", s.cpu_history.view_of(), p.cpu, 100.0, w, h, s.span)
+    v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
+        figure(mut v, p, "speed", "Speed", ghz(s.cpu_mhz))
+        figure(mut v, p, "procs", "Processes", "${s.rows.len()}")
+        figure(mut v, p, "threads", "Threads", "${s.threads}")
+        figure(mut v, p, "handles", "Handles", "${s.handles}")
+        let degrees = cpu_celsius(s.board.view_of())
+        if degrees > 0.0 { figure(mut v, p, "temp", "Temperature", "${one_decimal(degrees)} C") }
+    }
+    v.col("facts", ui.Box { gap: 2.0 }) { mut v =>
+        v.row("s1", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "base", "Base speed", ghz(s.cpu_info.base_mhz))
+            spec(mut v, p, "l1", "L1 cache", bytes_text(s.cpu_info.l1))
+        }
+        v.row("s2", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "sockets", "Sockets", "${s.cpu_info.sockets}")
+            spec(mut v, p, "l2", "L2 cache", bytes_text(s.cpu_info.l2))
+        }
+        v.row("s3", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "cores-n", "Cores", "${s.cpu_info.cores}")
+            spec(mut v, p, "l3", "L3 cache", bytes_text(s.cpu_info.l3))
+        }
+        v.row("s4", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "logical", "Logical processors", "${s.logical}")
+            spec(mut v, p, "up", "Up time", uptime_text(s.uptime_ms))
+        }
+        v.row("s5", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "virt", "Virtualization", if s.cpu_info.virtualization { "Enabled" } else { "Disabled" })
+        }
+    }
+    core_map(mut v, p, s.cores.view_of(), w, spare - h - 50.0)
+}
+
+fn memory_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32, h: f32) {
+    let reserved: u64 = if s.mem_info.installed > s.mem_total { s.mem_info.installed - s.mem_total } else { 0u64 }
+    heading(mut v, p, "Memory", "${bytes_text(s.mem_info.installed)} fitted", "${one_decimal(percent(s.mem_used, s.mem_total))}%", p.mem)
+    graph(mut v, p, "g", "Memory in use", bytes_text(s.mem_total), s.mem_history.view_of(), p.mem, 100.0, w, h, s.span)
+    v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
+        figure(mut v, p, "used", "In use", bytes_text(s.mem_used))
+        figure(mut v, p, "free", "Available", bytes_text(s.mem_total - s.mem_used))
+        figure(mut v, p, "cached", "Cached", bytes_text(s.cached))
+        figure(mut v, p, "commit", "Committed", bytes_text(s.commit_used))
+    }
+    v.row("s1", ui.Box { gap: 16.0 }) { mut v =>
+        spec(mut v, p, "limit", "Commit limit", bytes_text(s.commit_limit))
+        spec(mut v, p, "mts", "Speed", "${s.mem_info.speed_mts} MT/s")
+    }
+    v.row("s2", ui.Box { gap: 16.0 }) { mut v =>
+        spec(mut v, p, "paged", "Paged pool", bytes_text(s.paged_pool))
+        spec(mut v, p, "slots", "Slots used", "${s.mem_info.slots_used} of ${s.mem_info.slots_total}")
+    }
+    v.row("s3", ui.Box { gap: 16.0 }) { mut v =>
+        spec(mut v, p, "nonpaged", "Non-paged pool", bytes_text(s.nonpaged_pool))
+        spec(mut v, p, "form", "Form factor", s.mem_info.form)
+    }
+    v.row("s4", ui.Box { gap: 16.0 }) { mut v =>
+        spec(mut v, p, "standby", "Standby", bytes_text(s.standby))
+        spec(mut v, p, "reserved", "Hardware reserved", bytes_text(reserved))
+    }
+    v.row("s5", ui.Box { gap: 16.0 }) { mut v =>
+        spec(mut v, p, "modified", "Modified", bytes_text(s.modified))
+    }
+}
+
+fn disk_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
+    let active = latest(s.disks[i].values)
+    heading(mut v, p, "Disk ${s.disks[i].name}", volumes_text(s, s.disks[i].name), "${one_decimal(active)}%", p.disk)
+    graph(mut v, p, "g", "Active time", "100%", s.disks[i].values.view_of(), p.disk, 100.0, w, h, s.span)
+    v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
+        figure(mut v, p, "read", "Read", rate_text(s.disks[i].now.to_u64()))
+        figure(mut v, p, "write", "Write", rate_text(s.disks[i].other.to_u64()))
+        figure(mut v, p, "resp", "Response time", "${one_decimal(s.disks[i].extra)} ms")
+    }
+    let index = disk_index(s.disks[i].name)
+    for k in 0..s.disk_info.len() {
+        if s.disk_info[k].index != index { continue }
+        let d = s.disk_info[k]
+        v.row("s1", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "model", "Model", if d.model.is_empty() { "Not reported" } else { d.model.clone() })
+            spec(mut v, p, "kind", "Type", d.kind.clone())
+        }
+        v.row("s2", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "size", "Capacity", bytes_text(d.size))
+            spec(mut v, p, "health", "Health", if d.health.is_empty() { "Not reported" } else { d.health.clone() })
+        }
+        if !d.health.is_empty() {
+            v.row("s3", ui.Box { gap: 16.0 }) { mut v =>
+                spec(mut v, p, "temp", "Temperature", celsius_text(d.celsius))
+                spec(mut v, p, "worn", "Endurance used", "${d.worn}%")
+            }
+        }
+        break
+    }
+}
+
+fn network_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
+    let top = peak(s.nets[i].values)
+    heading(mut v, p, "Network ${i}", s.nets[i].name, rate_text((s.nets[i].now + s.nets[i].other).to_u64()), p.net)
+    graph(mut v, p, "g", "Throughput", rate_text(top.to_u64()), s.nets[i].values.view_of(), p.net, top, w, h, s.span)
+    v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
+        figure(mut v, p, "down", "Receive", rate_text(s.nets[i].now.to_u64()))
+        figure(mut v, p, "up", "Send", rate_text(s.nets[i].other.to_u64()))
+        figure(mut v, p, "link", "Link speed", link_text(s.nets[i].extra))
+    }
+    for k in 0..s.net_info.len() {
+        if s.net_info[k].key != s.nets[i].name { continue }
+        let a = s.net_info[k]
+        v.row("s1", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "friendly", "Connection", a.friendly.clone())
+            spec(mut v, p, "kind", "Type", a.kind.clone())
+        }
+        v.row("s2", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "v4", "IPv4", if a.ipv4.is_empty() { "None" } else { a.ipv4.clone() })
+        }
+        v.row("s3", ui.Box { gap: 16.0 }) { mut v =>
+            spec(mut v, p, "v6", "IPv6", if a.ipv6.is_empty() { "None" } else { a.ipv6.clone() })
+        }
+        break
+    }
+}
+
+fn gpu_detail(mut v: ui.View<Msg>, p: Pal, s: State, i: u64, w: f32, h: f32) {
+    let quiet = ink(mut v, p.muted, 12.5, FACE_UI)
+    heading(mut v, p, "GPU ${i}", s.cards[i].name, "${one_decimal(s.cards[i].usage)}%", p.gpu)
+    graph(mut v, p, "g", "Busiest engine", "100%", s.cards[i].history.view_of(), p.gpu, 100.0, w, h, s.span)
+    v.row("f1", ui.Box { gap: 8.0 }) { mut v =>
+        figure(mut v, p, "mem", "Dedicated memory", bytes_text(s.cards[i].memory))
+        figure(mut v, p, "total", "Memory size", bytes_text(s.cards[i].memory_total))
+        figure(mut v, p, "shared", "Shared memory", bytes_text(s.cards[i].shared))
+        figure(mut v, p, "temp", "Temperature", celsius_text(s.cards[i].celsius))
+    }
+    v.row("s1", ui.Box { gap: 16.0 }) { mut v =>
+        spec(mut v, p, "fan", "Fan", if s.cards[i].fan_rpm == 0u32 { "Not reported" } else { "${s.cards[i].fan_rpm} RPM" })
+        spec(mut v, p, "driver", "Driver", if s.cards[i].driver.is_empty() { "Not reported" } else { s.cards[i].driver.clone() })
+    }
+    v.text("engines", if s.cards[i].engines.is_empty() { "All engines are idle." } else { s.cards[i].engines.clone() }, quiet)
+}
+
+fn thermal_detail(mut v: ui.View<Msg>, p: Pal, s: State, w: f32) {
+    let note = ink(mut v, p.muted, 12.5, FACE_UI)
+    let big = ink(mut v, p.text, 26.0, FACE_UI_BOLD)
+    v.text("t", "Temperatures", big)
+    if !s.admin {
+        v.text("why", "Processor temperatures come from the board controller, which only administrators can ask.", note)
+        button(mut v, p, "elevate-temps", "Restart as admin", 180.0, p.text, p.raised, .Elevate)
+    } else if s.board.is_empty() {
+        v.text("why", if s.board_note.is_empty() { "No readings yet." } else { s.board_note.clone() }, note)
+    } else {
+        // Processor sensors first, then the rest of the board's; five to a row.
+        let shown: Vec<u64> = []
+        for i in 0..s.board.len() {
+            if std.text.ascii_lower_str(s.board[i].name.clone()).contains("cpu") { shown.push(i) }
+        }
+        for i in 0..s.board.len() {
+            if !std.text.ascii_lower_str(s.board[i].name.clone()).contains("cpu") { shown.push(i) }
+        }
+        for row in 0..((shown.len() + 4u64) / 5u64) {
+            v.row_at("board", row, ui.Box { gap: 8.0 }) { mut v =>
+                for k in 0..5u64 {
+                    let at = row * 5u64 + k
+                    if at >= shown.len() { break }
+                    let i = shown[at]
+                    v.col_at("sensor", k, ui.Box {}) { mut v =>
+                        figure(mut v, p, "f", s.board[i].name.clone(), "${one_decimal(s.board[i].celsius)} C")
+                    }
+                }
+            }
+        }
+    }
+    v.row("cards", ui.Box { gap: 16.0 }) { mut v =>
+        for i in 0..s.cards.len() {
+            if s.cards[i].celsius <= 0.0 { continue }
+            v.col_at("c", i, ui.Box { w: .Fixed(220.0) }) { mut v =>
+                figure(mut v, p, "f", "GPU ${i}  ${s.cards[i].name}", celsius_text(s.cards[i].celsius))
+            }
+        }
+    }
+    for i in 0..s.zones.len() {
+        v.col_at("z", i, ui.Box {}) { mut v =>
+            graph(mut v, p, "g", s.zones[i].name, celsius_text(s.zones[i].now), s.zones[i].values.view_of(), p.danger, 110.0, w, 100.0, s.span)
+        }
+    }
+}
+
+pub fn performance_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let w = v.width() - RAIL_W - LIST_W - 70.0
+    let tall = v.height() - 450.0
+    let h: f32 = if tall < 150.0 { 150.0 } else if tall > 380.0 { 380.0 } else { tall }
+    v.row("perf", ui.Box { h: .Fill, gap: 14.0 }) { mut v =>
+        device_list(mut v, p, s)
+        v.scroll("detail", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            match s.device {
+                .Cpu => cpu_detail(mut v, p, s, w)
+                .Memory => memory_detail(mut v, p, s, w, h)
+                .Disk => { if s.unit < s.disks.len() { disk_detail(mut v, p, s, s.unit, w, h) } }
+                .Network => { if s.unit < s.nets.len() { network_detail(mut v, p, s, s.unit, w, h) } }
+                .Gpu => { if s.unit < s.cards.len() { gpu_detail(mut v, p, s, s.unit, w, h) } }
+                .Thermal => thermal_detail(mut v, p, s, w)
+            }
+        }
+    }
+}

@@ -1,0 +1,168 @@
+namespace taskman
+
+// Programs that start at sign-in: the Run registry keys and the two Startup folders.
+// Enable/disable writes the same StartupApproved value Windows Task Manager writes.
+
+pub shareable extern service RegSys {
+    fn open_key(root: u64, @ptr path: [u16], options: u32, access: u32, mut key: u64) -> i32 = "RegOpenKeyExW";
+    fn create_key(root: u64, @ptr path: [u16], reserved: u32, class: u64, options: u32, access: u32, security: u64, mut key: u64, mut made: u32) -> i32 = "RegCreateKeyExW";
+    fn enum_value(key: u64, index: u32, @ptr mut name: [u16], mut name_len: u32, reserved: u64, mut kind: u32, data: u64, mut data_len: u32) -> i32 = "RegEnumValueW";
+    fn query_value(key: u64, @ptr name: [u16], reserved: u64, mut kind: u32, data: u64, mut data_len: u32) -> i32 = "RegQueryValueExW";
+    fn set_value(key: u64, @ptr name: [u16], reserved: u32, kind: u32, @ptr data: [u8], len: u32) -> i32 = "RegSetValueExW";
+    fn close_key(key: u64) -> i32 = "RegCloseKey";
+    fn find_first(@ptr pattern: [u16], data: u64) -> u64 = "FindFirstFileW";
+    fn find_next(h: u64, data: u64) -> i32 = "FindNextFileW";
+    fn find_close(h: u64) -> i32 = "FindClose";
+}
+
+pub const HKCU: u64 = 0xFFFF_FFFF_8000_0001u64
+pub const HKLM: u64 = 0xFFFF_FFFF_8000_0002u64
+const KEY_READ: u32 = 0x20019u32
+const KEY_WRITE: u32 = 0x20006u32
+const NOT_FOUND: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+
+const APPROVED: str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\"
+
+pub struct StartupRow {
+    pub name: str
+    pub command: str
+    pub source: str
+    /// Registry hive holding the on/off flag, and its StartupApproved subkey.
+    pub root: u64
+    pub flag_key: str
+    pub enabled: bool
+}
+
+/// Reads a registry string value. Empty when missing.
+pub fn reg_text(root: u64, path: str, name: str) -> str needs { RegSys, MemSys } {
+    let p = wz(path)
+    let key: u64 = 0u64
+    if RegSys.open_key(root, p.view_of(), 0u32, KEY_READ, mut key) != 0i32 { return "" }
+    defer { let _ = RegSys.close_key(key) }
+    let raw = mem_alloc(4096u64)
+    if raw == 0u64 { return "" }
+    defer { mem_free(raw) }
+    let n = wz(name)
+    let kind: u32 = 0u32
+    let len: u32 = 4094u32
+    if RegSys.query_value(key, n.view_of(), 0u64, mut kind, raw, mut len) != 0i32 { return "" }
+    wide_at(mem_read(raw, len.to_u64()).view_of(), 0u64, len.to_u64() / 2u64)
+}
+
+/// Reads a registry DWORD. Zero when missing.
+pub fn reg_number(root: u64, path: str, name: str) -> u32 needs { RegSys, MemSys } {
+    let p = wz(path)
+    let key: u64 = 0u64
+    if RegSys.open_key(root, p.view_of(), 0u32, KEY_READ, mut key) != 0i32 { return 0u32 }
+    defer { let _ = RegSys.close_key(key) }
+    let raw = mem_alloc(8u64)
+    if raw == 0u64 { return 0u32 }
+    defer { mem_free(raw) }
+    let n = wz(name)
+    let kind: u32 = 0u32
+    let len: u32 = 4u32
+    if RegSys.query_value(key, n.view_of(), 0u64, mut kind, raw, mut len) != 0i32 { return 0u32 }
+    u32_at(mem_read(raw, 4u64).view_of(), 0u64)
+}
+
+/// True unless the user chose the dark app theme in Windows settings.
+pub fn system_uses_light() -> bool needs { RegSys, MemSys } {
+    let path = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+    reg_number(HKCU, path, "AppsUseLightTheme") != 0u32
+}
+
+/// A missing flag means enabled; otherwise an odd first byte means disabled.
+fn approved(root: u64, flag_key: str, name: str) -> bool needs { RegSys, MemSys } {
+    let p = wz("${APPROVED}${flag_key}")
+    let key: u64 = 0u64
+    if RegSys.open_key(root, p.view_of(), 0u32, KEY_READ, mut key) != 0i32 { return true }
+    defer { let _ = RegSys.close_key(key) }
+    let raw = mem_alloc(64u64)
+    if raw == 0u64 { return true }
+    defer { mem_free(raw) }
+    let n = wz(name)
+    let kind: u32 = 0u32
+    let len: u32 = 64u32
+    if RegSys.query_value(key, n.view_of(), 0u64, mut kind, raw, mut len) != 0i32 { return true }
+    let b = mem_read(raw, 1u64)
+    (b.view_of()[0u64] & 1u8) == 0u8
+}
+
+fn run_key(root: u64, path: str, source: str, flag_key: str, mut out: Vec<StartupRow>) needs { RegSys, MemSys } {
+    let p = wz(path)
+    let key: u64 = 0u64
+    if RegSys.open_key(root, p.view_of(), 0u32, KEY_READ, mut key) != 0i32 { return }
+    defer { let _ = RegSys.close_key(key) }
+    let raw = mem_alloc(4096u64)
+    if raw == 0u64 { return }
+    defer { mem_free(raw) }
+    let index: u32 = 0u32
+    while index < 256u32 {
+        let name = units(512u64)
+        let name_len: u32 = 512u32
+        let kind: u32 = 0u32
+        let len: u32 = 4094u32
+        if RegSys.enum_value(key, index, mut name, mut name_len, 0u64, mut kind, raw, mut len) != 0i32 { break }
+        let value = wide_units(name.view_of())
+        if !value.is_empty() {
+            out.push(StartupRow {
+                command: wide_at(mem_read(raw, len.to_u64()).view_of(), 0u64, len.to_u64() / 2u64),
+                source: source.clone(), root, flag_key: flag_key.clone(),
+                enabled: approved(root, flag_key, value),
+                name: value,
+            })
+        }
+        index += 1u32
+    }
+}
+
+fn startup_folder(root: u64, folder: str, source: str, mut out: Vec<StartupRow>) needs { RegSys, MemSys } {
+    let pattern = wz("${folder}\\*")
+    // WIN32_FIND_DATAW is 592 bytes with the file name at offset 44.
+    let raw = mem_alloc(600u64)
+    if raw == 0u64 { return }
+    defer { mem_free(raw) }
+    let h = RegSys.find_first(pattern.view_of(), raw)
+    if h == NOT_FOUND { return }
+    defer { let _ = RegSys.find_close(h) }
+    for _i in 0..256u64 {
+        let block = mem_read(raw, 592u64)
+        let b = block.view_of()
+        let name = wide_at(b, 44u64, 260u64)
+        // 0x10 is a directory; desktop.ini is folder metadata.
+        if (u32_at(b, 0u64) & 0x10u32) == 0u32 && name != "desktop.ini" {
+            out.push(StartupRow {
+                command: "${folder}\\${name}", source: source.clone(), root,
+                flag_key: "StartupFolder", enabled: approved(root, "StartupFolder", name),
+                name,
+            })
+        }
+        if RegSys.find_next(h, raw) == 0i32 { break }
+    }
+}
+
+pub fn list_startup() -> Vec<StartupRow> needs { RegSys, MemSys, ShellSys } {
+    let out: Vec<StartupRow> = []
+    let run = "Software\\Microsoft\\Windows\\CurrentVersion\\Run"
+    let run32 = "Software\\WOW6432Node\\Microsoft\\Windows\\CurrentVersion\\Run"
+    run_key(HKCU, run, "Your account", "Run", mut out)
+    run_key(HKLM, run, "All users", "Run", mut out)
+    run_key(HKLM, run32, "All users (32-bit)", "Run32", mut out)
+    let tail = "Microsoft\\Windows\\Start Menu\\Programs\\Startup"
+    startup_folder(HKCU, expand_env("%APPDATA%\\${tail}"), "Your Startup folder", mut out)
+    startup_folder(HKLM, expand_env("%ProgramData%\\${tail}"), "Shared Startup folder", mut out)
+    out
+}
+
+/// Entries under HKLM need administrator rights to change.
+pub fn set_startup(root: u64, flag_key: str, name: str, on: bool) -> bool needs { RegSys } {
+    let p = wz("${APPROVED}${flag_key}")
+    let key: u64 = 0u64
+    let made: u32 = 0u32
+    if RegSys.create_key(root, p.view_of(), 0u32, 0u64, 0u32, KEY_WRITE, 0u64, mut key, mut made) != 0i32 { return false }
+    defer { let _ = RegSys.close_key(key) }
+    let data: Vec<u8> = [if on { 2u8 } else { 3u8 }, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    let n = wz(name)
+    // REG_BINARY = 3
+    RegSys.set_value(key, n.view_of(), 0u32, 3u32, data.view_of(), 12u32) == 0i32
+}

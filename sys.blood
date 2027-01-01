@@ -1,0 +1,353 @@
+namespace taskman
+
+// Processes and memory: sampling, and the actions that can be taken on a process.
+
+pub shareable extern service TaskSys {
+    fn query_system(class: u32, buf: u64, len: u32, mut need: u32) -> u32 = "NtQuerySystemInformation";
+    fn query_process(h: u64, class: u32, buf: u64, len: u32, mut need: u32) -> u32 = "NtQueryInformationProcess";
+    fn suspend(h: u64) -> u32 = "NtSuspendProcess";
+    fn resume(h: u64) -> u32 = "NtResumeProcess";
+    fn performance_info(buf: u64, cb: u32) -> i32 = "K32GetPerformanceInfo";
+    fn open(access: u32, inherit: i32, pid: u32) -> u64 = "OpenProcess";
+    fn close(h: u64) -> i32 = "CloseHandle";
+    fn terminate(h: u64, code: u32) -> i32 = "TerminateProcess";
+    fn process_times(h: u64, mut created: u64, mut exited: u64, mut kernel: u64, mut user: u64) -> i32 = "GetProcessTimes";
+    fn image_name(h: u64, flags: u32, @ptr mut buf: [u16], mut size: u32) -> i32 = "QueryFullProcessImageNameW";
+    fn priority_class(h: u64) -> u32 = "GetPriorityClass";
+    fn set_priority_class(h: u64, class: u32) -> i32 = "SetPriorityClass";
+    fn set_information(h: u64, class: u32, @ptr data: [u32], size: u32) -> i32 = "SetProcessInformation";
+    fn affinity(h: u64, mut process: u64, mut system: u64) -> i32 = "GetProcessAffinityMask";
+    fn set_affinity(h: u64, mask: u64) -> i32 = "SetProcessAffinityMask";
+    fn open_token(h: u64, access: u32, mut token: u64) -> i32 = "OpenProcessToken";
+    fn token_info(token: u64, class: u32, buf: u64, len: u32, mut need: u32) -> i32 = "GetTokenInformation";
+    fn account(system: u64, sid: u64, @ptr mut name: [u16], mut name_len: u32, @ptr mut domain: [u16], mut domain_len: u32, mut usage: u32) -> i32 = "LookupAccountSidW";
+    fn system_times(mut idle: u64, mut kernel: u64, mut user: u64) -> i32 = "GetSystemTimes";
+    fn tick_ms() -> u64 = "GetTickCount64";
+    fn next_window(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn window_visible(w: u64) -> i32 = "IsWindowVisible";
+    fn window_owner(w: u64, cmd: u32) -> u64 = "GetWindow";
+    fn window_title(w: u64, @ptr mut buf: [u16], n: i32) -> i32 = "GetWindowTextW";
+    fn window_pid(w: u64, mut pid: u32) -> u32 = "GetWindowThreadProcessId";
+    fn critical(h: u64, mut answer: i32) -> i32 = "IsProcessCritical";
+}
+
+const QUERY_LIMITED: u32 = 0x1000u32
+const TERMINATE: u32 = 0x0001u32
+const SET_INFO: u32 = 0x0200u32
+const SUSPEND_RESUME: u32 = 0x0800u32
+const SPI_CLASS: u32 = 5u32
+const SPI_HEADER: u64 = 256u64
+const THREAD_RECORD: u64 = 80u64
+
+pub const PRIORITY_LOW: u32 = 0x40u32
+pub const PRIORITY_BELOW: u32 = 0x4000u32
+pub const PRIORITY_NORMAL: u32 = 0x20u32
+pub const PRIORITY_ABOVE: u32 = 0x8000u32
+pub const PRIORITY_HIGH: u32 = 0x80u32
+pub const PRIORITY_REALTIME: u32 = 0x100u32
+
+/// One process at one instant. Times are 100ns units, memory and IO are bytes.
+pub struct Proc {
+    pub pid: u32
+    pub parent: u32
+    pub session: u32
+    pub name: str
+    pub threads: u32
+    pub handles: u32
+    pub base_priority: u32
+    pub cpu_time: u64
+    pub created: u64
+    /// Private working set, the figure Windows Task Manager shows.
+    pub memory: u64
+    pub peak_memory: u64
+    pub commit: u64
+    pub io_bytes: u64
+    pub suspended: bool
+}
+
+pub struct Sample {
+    pub procs: Vec<Proc>
+    pub idle: u64
+    pub kernel: u64
+    pub user: u64
+    pub mem_total: u64
+    pub mem_avail: u64
+    pub commit_limit: u64
+    pub commit_used: u64
+    pub cached: u64
+    pub paged_pool: u64
+    pub nonpaged_pool: u64
+    pub handles: u32
+    pub uptime_ms: u64
+}
+
+fn all_waiting_suspended(b: [u8], first: u64, count: u32) -> bool {
+    if count == 0u32 { return false }
+    for i in 0..count.to_u64() {
+        let at = first + i * THREAD_RECORD
+        // ThreadState 5 = waiting, WaitReason 5 = suspended.
+        if u32_at(b, at + 68u64) != 5u32 || u32_at(b, at + 72u64) != 5u32 { return false }
+    }
+    true
+}
+
+fn decode_processes(b: [u8], base: u64, mut out: Vec<Proc>) {
+    let at: u64 = 0u64
+    while at + SPI_HEADER <= b.len() {
+        let pid = u64_at(b, at + 80u64).to_u32()
+        // PID 0 is the idle pseudo-process; its time is already counted as system idle.
+        if pid != 0u32 {
+            let len = u16_at(b, at + 56u64).to_u64() / 2u64
+            let name = wide_ptr(b, base, u64_at(b, at + 64u64), len)
+            let threads = u32_at(b, at + 4u64)
+            out.push(Proc {
+                pid,
+                parent: u64_at(b, at + 88u64).to_u32(),
+                session: u32_at(b, at + 100u64),
+                name: if name.is_empty() { "System" } else { name },
+                threads,
+                handles: u32_at(b, at + 96u64),
+                base_priority: u32_at(b, at + 72u64),
+                cpu_time: u64_at(b, at + 40u64) + u64_at(b, at + 48u64),
+                created: u64_at(b, at + 32u64),
+                memory: u64_at(b, at + 8u64),
+                peak_memory: u64_at(b, at + 136u64),
+                commit: u64_at(b, at + 184u64),
+                io_bytes: u64_at(b, at + 232u64) + u64_at(b, at + 240u64),
+                suspended: all_waiting_suspended(b, at + SPI_HEADER, threads),
+            })
+        }
+        let next = u32_at(b, at).to_u64()
+        if next == 0u64 { break }
+        at += next
+    }
+}
+
+fn list_processes(mut out: Vec<Proc>) needs { TaskSys, MemSys } {
+    let cap: u64 = 1048576u64
+    for _try in 0..8u64 {
+        let raw = mem_alloc(cap)
+        if raw == 0u64 { return }
+        let need: u32 = 0u32
+        let status = TaskSys.query_system(SPI_CLASS, raw, cap.to_u32(), mut need)
+        if status == 0u32 {
+            let bytes = mem_read(raw, need.to_u64())
+            mem_free(raw)
+            decode_processes(bytes.view_of(), raw, mut out)
+            return
+        }
+        mem_free(raw)
+        cap = cap * 2u64
+    }
+}
+
+pub fn take_sample() -> Sample needs { TaskSys, MemSys } {
+    let s = Sample {
+        procs: [], idle: 0u64, kernel: 0u64, user: 0u64, mem_total: 0u64, mem_avail: 0u64,
+        commit_limit: 0u64, commit_used: 0u64, cached: 0u64, paged_pool: 0u64, nonpaged_pool: 0u64,
+        handles: 0u32, uptime_ms: TaskSys.tick_ms(),
+    }
+    let _ = TaskSys.system_times(mut s.idle, mut s.kernel, mut s.user)
+    let raw = mem_alloc(104u64)
+    if raw != 0u64 {
+        if TaskSys.performance_info(raw, 104u32) != 0i32 {
+            let b = mem_read(raw, 104u64)
+            let v = b.view_of()
+            let page = u64_at(v, 80u64)
+            s.commit_used = u64_at(v, 8u64) * page
+            s.commit_limit = u64_at(v, 16u64) * page
+            s.mem_total = u64_at(v, 32u64) * page
+            s.mem_avail = u64_at(v, 40u64) * page
+            s.cached = u64_at(v, 48u64) * page
+            s.paged_pool = u64_at(v, 64u64) * page
+            s.nonpaged_pool = u64_at(v, 72u64) * page
+            s.handles = u32_at(v, 88u64)
+        }
+        mem_free(raw)
+    }
+    list_processes(mut s.procs)
+    s
+}
+
+// ---------------------------------------------------------------------------
+// Facts that need the process opened. Protected processes leave these blank.
+
+pub struct Detail {
+    pub pid: u32
+    pub path: str
+    pub command: str
+    pub user: str
+    pub priority: u32
+    pub affinity: u64
+    pub system_affinity: u64
+}
+
+fn process_path(h: u64) -> str needs { TaskSys } {
+    let buf = units(1024u64)
+    let n: u32 = 1024u32
+    if TaskSys.image_name(h, 0u32, mut buf, mut n) == 0i32 { return "" }
+    wide_units(buf.view_of())
+}
+
+fn process_command(h: u64) -> str needs { TaskSys, MemSys } {
+    let cap: u64 = 65600u64
+    let raw = mem_alloc(cap)
+    if raw == 0u64 { return "" }
+    defer { mem_free(raw) }
+    let need: u32 = 0u32
+    // Class 60 = ProcessCommandLineInformation: a UNICODE_STRING followed by its text.
+    if TaskSys.query_process(h, 60u32, raw, cap.to_u32(), mut need) != 0u32 { return "" }
+    let b = mem_read(raw, need.to_u64())
+    let v = b.view_of()
+    wide_ptr(v, raw, u64_at(v, 8u64), u16_at(v, 0u64).to_u64() / 2u64)
+}
+
+fn process_user(h: u64) -> str needs { TaskSys, MemSys } {
+    let token: u64 = 0u64
+    if TaskSys.open_token(h, 0x0008u32, mut token) == 0i32 { return "" }
+    defer { let _ = TaskSys.close(token) }
+    let raw = mem_alloc(512u64)
+    if raw == 0u64 { return "" }
+    defer { mem_free(raw) }
+    let need: u32 = 0u32
+    if TaskSys.token_info(token, 1u32, raw, 512u32, mut need) == 0i32 { return "" }
+    let sid = u64_at(mem_read(raw, 8u64).view_of(), 0u64)
+    let name = units(256u64)
+    let domain = units(256u64)
+    let name_len: u32 = 256u32
+    let domain_len: u32 = 256u32
+    let usage: u32 = 0u32
+    if TaskSys.account(0u64, sid, mut name, mut name_len, mut domain, mut domain_len, mut usage) == 0i32 { return "" }
+    wide_units(name.view_of())
+}
+
+/// Account name only, for the Users page and the process list.
+pub fn user_of(pid: u32) -> str needs { TaskSys, MemSys } {
+    let h = TaskSys.open(QUERY_LIMITED, 0i32, pid)
+    if h == 0u64 { return "" }
+    defer { let _ = TaskSys.close(h) }
+    process_user(h)
+}
+
+pub fn detail_of(pid: u32) -> Detail needs { TaskSys, MemSys } {
+    let d = Detail { pid, path: "", command: "", user: "", priority: 0u32, affinity: 0u64, system_affinity: 0u64 }
+    let h = TaskSys.open(QUERY_LIMITED, 0i32, pid)
+    if h == 0u64 { return d }
+    defer { let _ = TaskSys.close(h) }
+    d.path = process_path(h)
+    d.command = process_command(h)
+    d.user = process_user(h)
+    d.priority = TaskSys.priority_class(h)
+    let _ = TaskSys.affinity(h, mut d.affinity, mut d.system_affinity)
+    d
+}
+
+/// Full image path, or empty when Windows will not open the process.
+pub fn path_of(pid: u32) -> str needs { TaskSys } {
+    let h = TaskSys.open(QUERY_LIMITED, 0i32, pid)
+    if h == 0u64 { return "" }
+    defer { let _ = TaskSys.close(h) }
+    process_path(h)
+}
+
+/// Process ids that own a visible, titled, top-level window: what Task Manager calls "Apps".
+pub fn app_windows() -> Map<u32, str> needs { TaskSys } {
+    let out: Map<u32, str> = Map.new()
+    let w = TaskSys.next_window(0u64, 0u64, 0u64, 0u64)
+    let title = units(256u64)
+    let seen: u64 = 0u64
+    while w != 0u64 && seen < 4096u64 {
+        seen += 1u64
+        // GW_OWNER = 4: owned windows are dialogs and tool windows of another one.
+        if TaskSys.window_visible(w) != 0i32 && TaskSys.window_owner(w, 4u32) == 0u64 {
+            if TaskSys.window_title(w, mut title, 256i32) > 0i32 {
+                let pid: u32 = 0u32
+                let _ = TaskSys.window_pid(w, mut pid)
+                if pid != 0u32 { out.insert(pid, wide_units(title.view_of())) }
+            }
+        }
+        w = TaskSys.next_window(0u64, w, 0u64, 0u64)
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Actions. Each one re-checks the creation time so a reused PID is never touched.
+
+pub fn open_checked(access: u32, pid: u32, created: u64) -> u64 needs { TaskSys } {
+    let h = TaskSys.open(access | QUERY_LIMITED, 0i32, pid)
+    if h == 0u64 { return 0u64 }
+    let now_created: u64 = 0u64
+    let exited: u64 = 0u64
+    let kernel: u64 = 0u64
+    let user: u64 = 0u64
+    if TaskSys.process_times(h, mut now_created, mut exited, mut kernel, mut user) == 0i32 || now_created != created {
+        let _ = TaskSys.close(h)
+        return 0u64
+    }
+    h
+}
+
+fn marked_critical(h: u64) -> bool needs { TaskSys } {
+    let answer: i32 = 0i32
+    TaskSys.critical(h, mut answer) != 0i32 && answer != 0i32
+}
+
+/// Names Windows cannot run without, used only for a process it will not let us ask about.
+fn system_name(name: str) -> bool {
+    let n = std.text.ascii_lower_str(name)
+    n == "system" || n == "registry" || n == "memory compression" || n == "secure system"
+        || n == "smss.exe" || n == "csrss.exe" || n == "wininit.exe" || n == "winlogon.exe"
+        || n == "services.exe" || n == "lsass.exe"
+}
+
+/// True when ending or freezing this process would take Windows down with it.
+pub fn is_critical(pid: u32, name: str) -> bool needs { TaskSys } {
+    if pid == 4u32 { return true }
+    let h = TaskSys.open(QUERY_LIMITED, 0i32, pid)
+    if h == 0u64 { return system_name(name) }
+    defer { let _ = TaskSys.close(h) }
+    marked_critical(h)
+}
+
+pub fn end_process(pid: u32, created: u64) -> bool needs { TaskSys } {
+    let h = open_checked(TERMINATE, pid, created)
+    if h == 0u64 { return false }
+    defer { let _ = TaskSys.close(h) }
+    if marked_critical(h) { return false }
+    TaskSys.terminate(h, 1u32) != 0i32
+}
+
+pub fn suspend_process(pid: u32, created: u64, on: bool) -> bool needs { TaskSys } {
+    let h = open_checked(SUSPEND_RESUME, pid, created)
+    if h == 0u64 { return false }
+    defer { let _ = TaskSys.close(h) }
+    if on && marked_critical(h) { return false }
+    if on { TaskSys.suspend(h) == 0u32 } else { TaskSys.resume(h) == 0u32 }
+}
+
+pub fn set_priority(pid: u32, created: u64, class: u32) -> bool needs { TaskSys } {
+    let h = open_checked(SET_INFO, pid, created)
+    if h == 0u64 { return false }
+    defer { let _ = TaskSys.close(h) }
+    TaskSys.set_priority_class(h, class) != 0i32
+}
+
+/// Efficiency mode: idle priority plus EcoQoS execution-speed throttling.
+pub fn set_efficiency(pid: u32, created: u64, on: bool) -> bool needs { TaskSys } {
+    let h = open_checked(SET_INFO, pid, created)
+    if h == 0u64 { return false }
+    defer { let _ = TaskSys.close(h) }
+    // PROCESS_POWER_THROTTLING_STATE { Version 1, ControlMask, StateMask }, class 4.
+    let state: Vec<u32> = [1u32, 1u32, if on { 1u32 } else { 0u32 }]
+    let ok = TaskSys.set_information(h, 4u32, state.view_of(), 12u32) != 0i32
+    let _ = TaskSys.set_priority_class(h, if on { PRIORITY_LOW } else { PRIORITY_NORMAL })
+    ok
+}
+
+pub fn set_process_affinity(pid: u32, created: u64, mask: u64) -> bool needs { TaskSys } {
+    let h = open_checked(SET_INFO, pid, created)
+    if h == 0u64 { return false }
+    defer { let _ = TaskSys.close(h) }
+    TaskSys.set_affinity(h, mask) != 0i32
+}

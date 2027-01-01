@@ -1,0 +1,202 @@
+namespace taskman
+
+// What each disk and network adapter is, and how healthy a disk says it is.
+
+pub struct DiskInfo {
+    /// The number Windows gives the physical drive.
+    pub index: u32
+    pub model: str
+    pub kind: str
+    pub size: u64
+    /// "Healthy" or "Failing"; empty when the drive does not report it.
+    pub health: str
+    /// Zero when the drive does not report it.
+    pub celsius: f32
+    /// Percent of rated endurance used; meaningful only with `health`.
+    pub worn: u32
+}
+
+pub struct NetInfo {
+    /// The adapter's description, spelled as the performance counters spell it.
+    pub key: str
+    pub friendly: str
+    pub kind: str
+    pub ipv4: str
+    pub ipv6: str
+}
+
+const IOCTL_QUERY_PROPERTY: u32 = 0x002D_1400u32
+const IOCTL_GEOMETRY_EX: u32 = 0x0007_00A0u32
+
+/// Sends one control request. Returns the answer, or nothing when the drive refuses.
+fn ask_drive(h: u64, code: u32, request: Vec<u8>, size: u64) -> Option<std.bytes.Bytes> needs { HwSys, MemSys } {
+    let n = request.len()
+    let input = mem_alloc(if n > 0u64 { n } else { 1u64 })
+    let output = mem_alloc(size)
+    defer { mem_free(input); mem_free(output) }
+    if input == 0u64 || output == 0u64 { return .None }
+    if n > 0u64 { write_mem(input, request) }
+    let got: u32 = 0u32
+    if HwSys.device_control(h, code, if n > 0u64 { input } else { 0u64 }, n.to_u32(), output, size.to_u32(), mut got, 0u64) == 0i32 { return .None }
+    .Some(mem_read(output, size))
+}
+
+/// STORAGE_PROPERTY_QUERY asking for one property.
+fn property(id: u32) -> Vec<u8> {
+    let q = zeros(12u64)
+    put_u32(mut q, 0u64, id)
+    q
+}
+
+/// The NUL-terminated ASCII string at `at`; offset 0 means the drive gave none.
+fn ascii_at(b: [u8], at: u64) -> str {
+    if at == 0u64 || at >= b.len() { return "" }
+    let end = at
+    while end < b.len() && b[end] != 0u8 { end += 1u64 }
+    let text = std.text.from_utf8_lossy(b[at..end])
+    text.trim().clone()
+}
+
+/// NVMe health log: critical warnings at 0, temperature in kelvin at 1, endurance used at 5.
+fn nvme_health(h: u64, mut info: DiskInfo) needs { HwSys, MemSys } {
+    // Property 50 (device protocol-specific), protocol NVMe = 3, data type log page = 2, page 2.
+    let q = zeros(560u64)
+    put_u32(mut q, 0u64, 50u32)
+    put_u32(mut q, 8u64, 3u32)
+    put_u32(mut q, 12u64, 2u32)
+    put_u32(mut q, 16u64, 2u32)
+    put_u32(mut q, 24u64, 40u32)
+    put_u32(mut q, 28u64, 512u32)
+    let .Some(answer) = ask_drive(h, IOCTL_QUERY_PROPERTY, q, 560u64) else { return }
+    let b = answer.view_of()
+    let log: u64 = 48u64
+    let kelvin = u16_at(b, log + 1u64).to_u32()
+    if kelvin == 0u32 { return }
+    info.health = if b[log] == 0u8 { "Healthy" } else { "Failing" }
+    info.celsius = (kelvin.to_f32() - 273.15)
+    info.worn = b[log + 5u64].to_u32()
+}
+
+/// Facts about physical drive `index`, without administrator rights.
+pub fn disk_info(index: u32) -> DiskInfo needs { HwSys, MemSys, TaskSys } {
+    let info = DiskInfo { index, model: "", kind: "", size: 0u64, health: "", celsius: 0.0, worn: 0u32 }
+    let path = wz("\\\\.\\PhysicalDrive${index}")
+    // No access rights asked for: enough for these queries. Shared read and write, open existing.
+    let h = HwSys.open_device(path.view_of(), 0u32, 3u32, 0u64, 3u32, 0u32, 0u64)
+    if h == 0xFFFF_FFFF_FFFF_FFFFu64 { return info }
+    defer { let _ = TaskSys.close(h) }
+    let bus: u32 = 0u32
+    if ask_drive(h, IOCTL_QUERY_PROPERTY, property(0u32), 1024u64) is .Some(d) {
+        let b = d.view_of()
+        let vendor = ascii_at(b, u32_at(b, 12u64).to_u64())
+        let product = ascii_at(b, u32_at(b, 16u64).to_u64())
+        info.model = if vendor.is_empty() { product } else { "${vendor} ${product}" }
+        bus = u32_at(b, 28u64)
+    }
+    if ask_drive(h, IOCTL_GEOMETRY_EX, [], 64u64) is .Some(g) { info.size = u64_at(g.view_of(), 24u64) }
+    // Property 7: whether seeking costs time, which is what sets a spinning disk apart.
+    let spins = false
+    if ask_drive(h, IOCTL_QUERY_PROPERTY, property(7u32), 16u64) is .Some(p) { spins = p.byte(8u64) != 0u8 }
+    info.kind = match bus {
+        17u32 => "NVMe SSD"
+        7u32 => "USB"
+        12u32 => "SD card"
+        _ => if spins { "HDD" } else { "SSD" }
+    }
+    if bus == 17u32 { nvme_health(h, mut info) }
+    info
+}
+
+/// The performance counters replace these characters in instance names.
+pub fn counter_name(description: str) -> str {
+    description.replace("(", "[").replace(")", "]").replace("#", "_").replace("/", "_")
+}
+
+fn hex_group(value: u16) -> str {
+    let digits: [u8] = "0123456789abcdef"
+    let out: Vec<u8> = []
+    let started = false
+    for i in 0..4u32 {
+        let d = ((value.to_u32() >> ((3u32 - i) * 4u32)) & 0xFu32).to_u64()
+        if d != 0u64 || started || i == 3u32 {
+            started = true
+            out.push(digits[d])
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Network adapters with their first IPv4 and IPv6 addresses.
+pub fn net_info() -> Vec<NetInfo> needs { HwSys, MemSys } {
+    let out: Vec<NetInfo> = []
+    let cap: u64 = 131072u64
+    let raw = mem_alloc(cap)
+    if raw == 0u64 { return out }
+    defer { mem_free(raw) }
+    let size: u32 = cap.to_u32()
+    // Every address family; skip anycast, multicast and DNS server lists (0x2 | 0x4 | 0x8).
+    if HwSys.adapters(0u32, 0x000Eu32, 0u64, raw, mut size) != 0u32 { return out }
+    let block = mem_read(raw, cap)
+    let b = block.view_of()
+    let at: u64 = 0u64
+    for _adapter in 0..128u64 {
+        let info = NetInfo {
+            key: counter_name(wide_ptr(b, raw, u64_at(b, at + 64u64), 256u64)),
+            friendly: wide_ptr(b, raw, u64_at(b, at + 72u64), 256u64),
+            kind: match u32_at(b, at + 100u64) {
+                6u32 => "Ethernet"
+                71u32 => "Wi-Fi"
+                _ => "Other"
+            },
+            ipv4: "", ipv6: "",
+        }
+        let next_address = u64_at(b, at + 24u64)
+        for _address in 0..64u64 {
+            if next_address < raw || next_address >= raw + cap { break }
+            let node = next_address - raw
+            let socket = u64_at(b, node + 16u64)
+            if socket >= raw && socket + 28u64 <= raw + cap {
+                let s = socket - raw
+                let family = u16_at(b, s)
+                if family == 2u16 && info.ipv4.is_empty() {
+                    info.ipv4 = "${b[s + 4u64]}.${b[s + 5u64]}.${b[s + 6u64]}.${b[s + 7u64]}"
+                }
+                if family == 23u16 && info.ipv6.is_empty() {
+                    let text = ""
+                    for g in 0..8u64 {
+                        let value = (b[s + 8u64 + g * 2u64].to_u16() << 8u16) | b[s + 9u64 + g * 2u64].to_u16()
+                        text = if g == 0u64 { hex_group(value) } else { "${text}:${hex_group(value)}" }
+                    }
+                    info.ipv6 = text
+                }
+            }
+            next_address = u64_at(b, node + 8u64)
+        }
+        out.push(info)
+        let next = u64_at(b, at + 8u64)
+        if next < raw || next >= raw + cap { break }
+        at = next - raw
+    }
+    out
+}
+
+/// The installed driver's version for the graphics adapter called `name`.
+pub fn driver_version(name: str) -> str needs { RegSys, MemSys } {
+    for i in 0..32u64 {
+        let digits = if i < 10u64 { "000${i}" } else { "00${i}" }
+        let key = "SYSTEM\\CurrentControlSet\\Control\\Class\\{4d36e968-e325-11ce-bfc1-08002be10318}\\${digits}"
+        if reg_text(HKLM, key, "DriverDesc") == name { return reg_text(HKLM, key, "DriverVersion") }
+    }
+    ""
+}
+
+/// The drive number at the start of a disk counter's name, such as `0 C:`.
+pub fn disk_index(name: str) -> u32 {
+    let b: [u8] = name
+    let n: u32 = 0u32
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { break }
+        n = n * 10u32 + (b[i] - '0').to_u32()
+    }
+    n
+}

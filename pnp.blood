@@ -1,0 +1,216 @@
+namespace taskman
+
+// Plug and Play devices: what is installed, how it is doing, and what can be done with it.
+
+pub shareable extern service PnpSys {
+    fn class_devices(guid: u64, enumerator: u64, window: u64, flags: u32) -> u64 = "SetupDiGetClassDevsW";
+    fn empty_list(guid: u64, window: u64) -> u64 = "SetupDiCreateDeviceInfoList";
+    fn next_device(set: u64, index: u32, data: u64) -> i32 = "SetupDiEnumDeviceInfo";
+    fn open_device_info(set: u64, @ptr id: [u16], window: u64, flags: u32, data: u64) -> i32 = "SetupDiOpenDeviceInfoW";
+    fn device_property(set: u64, data: u64, property: u32, mut kind: u32, buf: u64, size: u32, mut need: u32) -> i32 = "SetupDiGetDeviceRegistryPropertyW";
+    fn instance_id(set: u64, data: u64, @ptr mut id: [u16], n: u32, mut need: u32) -> i32 = "SetupDiGetDeviceInstanceIdW";
+    fn destroy_list(set: u64) -> i32 = "SetupDiDestroyDeviceInfoList";
+    fn node_status(mut status: u32, mut problem: u32, node: u32, flags: u32) -> u32 = "CM_Get_DevNode_Status";
+    fn disable(node: u32, flags: u32) -> u32 = "CM_Disable_DevNode";
+    fn enable(node: u32, flags: u32) -> u32 = "CM_Enable_DevNode";
+    fn locate(mut node: u32, @ptr id: Option<[u16]>, flags: u32) -> u32 = "CM_Locate_DevNodeW";
+    fn rescan(node: u32, flags: u32) -> u32 = "CM_Reenumerate_DevNode";
+    fn uninstall(window: u64, set: u64, data: u64, flags: u32, mut reboot: i32) -> i32 = "DiUninstallDevice";
+    fn roll_back(set: u64, data: u64, window: u64, flags: u32, mut reboot: i32) -> i32 = "DiRollbackDriver";
+    fn install_driver(window: u64, @ptr inf: [u16], flags: u32, mut reboot: i32) -> i32 = "DiInstallDriverW";
+}
+
+const DEVINFO_SIZE: u64 = 32u64
+const NO_SET: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+const DN_HAS_PROBLEM: u32 = 0x400u32
+const DN_DISABLEABLE: u32 = 0x2000u32
+
+pub struct PnpDevice {
+    /// The device instance id, which survives rescans and restarts.
+    pub id: str
+    pub name: str
+    pub class_name: str
+    pub maker: str
+    pub location: str
+    pub hardware_id: str
+    pub service: str
+    pub provider: str
+    pub version: str
+    pub date: str
+    pub inf: str
+    /// Windows' problem code; 0 when the device works, 22 when it is switched off.
+    pub problem: u32
+    pub present: bool
+    pub can_disable: bool
+    /// The class's `IconPath`, also the key its icon is stored under.
+    pub art: str = ""
+}
+
+/// What Device Manager says about a problem code.
+pub fn problem_text(problem: u32, present: bool) -> str {
+    if !present { return "Not connected" }
+    match problem {
+        0u32 => "Working properly"
+        1u32 => "Not configured correctly (code 1)"
+        10u32 => "Cannot start (code 10)"
+        12u32 => "Not enough free resources (code 12)"
+        14u32 => "Restart the computer to finish (code 14)"
+        18u32 => "Reinstall the driver (code 18)"
+        22u32 => "Disabled (code 22)"
+        24u32 => "Not present or not working (code 24)"
+        28u32 => "No driver installed (code 28)"
+        31u32 => "Windows cannot load the driver (code 31)"
+        37u32 => "The driver failed to initialise (code 37)"
+        39u32 => "The driver is missing or damaged (code 39)"
+        43u32 => "Stopped after reporting problems (code 43)"
+        45u32 => "Not connected (code 45)"
+        52u32 => "The driver's signature cannot be verified (code 52)"
+        _ => "Has a problem (code ${problem})"
+    }
+}
+
+/// The readable class name. Windows stores it as `@file.inf,%key%;Display adapters`.
+pub fn class_title_of(description: str, short_name: str) -> str {
+    let parts = description.split(";")
+    let last = if parts.is_empty() { "" } else { parts[parts.len() - 1u64].trim().clone() }
+    if last.is_empty() || last.starts_with("@") { windows_name(short_name) } else { last }
+}
+
+/// Classes whose readable name lives in a resource this app does not open.
+fn windows_name(short_name: str) -> str {
+    match std.text.ascii_lower_str(short_name) {
+        "cdrom" => "DVD/CD-ROM drives"
+        "hdc" => "IDE ATA/ATAPI controllers"
+        "hidclass" => "Human Interface Devices"
+        "image" => "Imaging devices"
+        "media" => "Sound, video and game controllers"
+        "net" => "Network adapters"
+        "printer" => "Printers"
+        "scsiadapter" => "Storage controllers"
+        "softwaredevice" => "Software devices"
+        "system" => "System devices"
+        "usb" => "Universal Serial Bus controllers"
+        "volume" => "Storage volumes"
+        _ => short_name.clone()
+    }
+}
+
+/// Text of one registry property. A list of strings gives its first entry.
+fn property_text(set: u64, data: u64, property: u32) -> str needs { PnpSys, MemSys } {
+    let raw = mem_alloc(2048u64)
+    if raw == 0u64 { return "" }
+    defer { mem_free(raw) }
+    let kind: u32 = 0u32
+    let need: u32 = 0u32
+    if PnpSys.device_property(set, data, property, mut kind, raw, 2046u32, mut need) == 0i32 { return "" }
+    wide_at(mem_read(raw, 2048u64).view_of(), 0u64, 1023u64)
+}
+
+/// A new SP_DEVINFO_DATA block with its size filled in. Release with `mem_free`.
+fn new_devinfo() -> u64 needs { MemSys, HwSys } {
+    let data = mem_alloc(DEVINFO_SIZE)
+    if data != 0u64 {
+        let size = zeros(4u64)
+        put_u32(mut size, 0u64, DEVINFO_SIZE.to_u32())
+        write_mem(data, size)
+    }
+    data
+}
+
+fn node_of(data: u64) -> u32 needs { MemSys } {
+    u32_at(mem_read(data, DEVINFO_SIZE).view_of(), 20u64)
+}
+
+/// Every device Windows knows. `hidden` adds the ones that are not connected now.
+pub fn list_devices(hidden: bool) -> Vec<PnpDevice> needs { PnpSys, MemSys, HwSys, RegSys } {
+    let out: Vec<PnpDevice> = []
+    // DIGCF_PRESENT = 2, DIGCF_ALLCLASSES = 4.
+    let set = PnpSys.class_devices(0u64, 0u64, 0u64, if hidden { 4u32 } else { 6u32 })
+    if set == NO_SET { return out }
+    defer { let _ = PnpSys.destroy_list(set) }
+    let data = new_devinfo()
+    if data == 0u64 { return out }
+    defer { mem_free(data) }
+    for index in 0..4096u64 {
+        if PnpSys.next_device(set, index.to_u32(), data) == 0i32 { break }
+        let id = units(512u64)
+        let need: u32 = 0u32
+        if PnpSys.instance_id(set, data, mut id, 512u32, mut need) == 0i32 { continue }
+        let status: u32 = 0u32
+        let problem: u32 = 0u32
+        let present = PnpSys.node_status(mut status, mut problem, node_of(data), 0u32) == 0u32
+        let friendly = property_text(set, data, 12u32)
+        let description = property_text(set, data, 0u32)
+        let class_guid = property_text(set, data, 8u32)
+        let class_title = if class_guid.is_empty() { "" } else {
+            class_title_of(reg_text(HKLM, "SYSTEM\\CurrentControlSet\\Control\\Class\\${class_guid}", "ClassDesc"), property_text(set, data, 7u32))
+        }
+        let art = if class_guid.is_empty() { "" } else {
+            reg_text(HKLM, "SYSTEM\\CurrentControlSet\\Control\\Class\\${class_guid}", "IconPath")
+        }
+        let driver_key = property_text(set, data, 9u32)
+        let key = "SYSTEM\\CurrentControlSet\\Control\\Class\\${driver_key}"
+        let has_driver = !driver_key.is_empty()
+        out.push(PnpDevice {
+            id: wide_units(id.view_of()),
+            name: if !friendly.is_empty() { friendly } else if !description.is_empty() { description } else { "Unknown device" },
+            class_name: if class_title.is_empty() { "Other devices" } else { class_title },
+            maker: property_text(set, data, 11u32),
+            location: property_text(set, data, 13u32),
+            hardware_id: property_text(set, data, 1u32),
+            service: property_text(set, data, 4u32),
+            provider: if has_driver { reg_text(HKLM, key, "ProviderName") } else { "" },
+            version: if has_driver { reg_text(HKLM, key, "DriverVersion") } else { "" },
+            date: if has_driver { reg_text(HKLM, key, "DriverDate") } else { "" },
+            inf: if has_driver { reg_text(HKLM, key, "InfPath") } else { "" },
+            problem: if present && (status & DN_HAS_PROBLEM) != 0u32 { problem } else { 0u32 },
+            present,
+            can_disable: present && (status & DN_DISABLEABLE) != 0u32,
+            art,
+        })
+    }
+    out
+}
+
+/// Switches a device off or on. Needs administrator rights.
+pub fn set_device(id: str, on: bool) -> bool needs { PnpSys } {
+    let wide = wz(id)
+    let node: u32 = 0u32
+    if PnpSys.locate(mut node, .Some(wide.view_of()), 0u32) != 0u32 { return false }
+    // CM_DISABLE_UI_NOT_OK | CM_DISABLE_PERSIST = 0xC.
+    if on { PnpSys.enable(node, 0u32) == 0u32 } else { PnpSys.disable(node, 0x0Cu32) == 0u32 }
+}
+
+/// Asks Windows to look for new or removed hardware.
+pub fn scan_hardware() -> bool needs { PnpSys } {
+    let root: u32 = 0u32
+    PnpSys.locate(mut root, .None, 0u32) == 0u32 && PnpSys.rescan(root, 0u32) == 0u32
+}
+
+/// Removes a device, or puts back the driver it had before. The flag says a restart is needed.
+pub fn change_driver(id: str, roll_back: bool) -> (bool, bool) needs { PnpSys, MemSys, HwSys } {
+    let set = PnpSys.empty_list(0u64, 0u64)
+    if set == NO_SET { return (false, false) }
+    defer { let _ = PnpSys.destroy_list(set) }
+    let data = new_devinfo()
+    if data == 0u64 { return (false, false) }
+    defer { mem_free(data) }
+    let wide = wz(id)
+    if PnpSys.open_device_info(set, wide.view_of(), 0u64, 0u32, data) == 0i32 { return (false, false) }
+    let reboot: i32 = 0i32
+    let ok = if roll_back {
+        PnpSys.roll_back(set, data, 0u64, 0u32, mut reboot) != 0i32
+    } else {
+        PnpSys.uninstall(0u64, set, data, 0u32, mut reboot) != 0i32
+    }
+    (ok, reboot != 0i32)
+}
+
+/// Installs the driver described by an `.inf` file on every device it fits.
+pub fn add_driver(inf: str) -> (bool, bool) needs { PnpSys } {
+    let wide = wz(inf)
+    let reboot: i32 = 0i32
+    // DIIRFLAG_FORCE_INF = 2: use this driver even if the current one ranks higher.
+    let ok = PnpSys.install_driver(0u64, wide.view_of(), 2u32, mut reboot) != 0i32
+    (ok, reboot != 0i32)
+}

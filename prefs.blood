@@ -1,0 +1,123 @@
+namespace taskman
+
+// What is remembered between runs: window and view settings, and the per-program rules.
+
+/// A priority and efficiency setting put back every time the program starts.
+pub struct Rule {
+    pub name: str
+    pub priority: u32
+    pub efficiency: bool
+}
+
+fn flag(on: bool) -> str {
+    if on { "1" } else { "0" }
+}
+
+fn number_in(text: str) -> u64 {
+    let n = std.text.parse_i64(text.trim()) catch { _ => 0i64 }
+    if n < 0i64 { 0u64 } else { n.to_u64() }
+}
+
+fn mode_word(m: ViewMode) -> str {
+    match m {
+        .List => "list"
+        .Grouped => "grouped"
+        .Tree => "tree"
+    }
+}
+
+fn speed_word(m: Speed) -> str {
+    match m {
+        .High => "fast"
+        .Normal => "normal"
+        .Low => "slow"
+        .Paused => "paused"
+    }
+}
+
+fn theme_word(m: ThemeChoice) -> str {
+    match m {
+        .Light => "light"
+        .Dark => "dark"
+        .System => "system"
+    }
+}
+
+/// The settings file, one `key|value...` line each.
+pub fn settings_text(s: State) -> str {
+    let lines: Vec<str> = [
+        "theme|${theme_word(s.theme)}",
+        "top|${flag(s.on_top)}",
+        "speed|${speed_word(s.speed)}",
+        "view|${mode_word(s.mode)}",
+        "span|${s.span}",
+    ]
+    let cols = columns(s)
+    for i in 0..cols.len() {
+        lines.push("column|${column_title(cols[i].column)}|${cols[i].width.to_u64()}|${flag(cols[i].shown)}")
+    }
+    for i in 0..s.rules.len() {
+        lines.push("rule|${s.rules[i].name}|${s.rules[i].priority}|${flag(s.rules[i].efficiency)}")
+    }
+    std.text.join(lines, "\n")
+}
+
+pub fn load_settings(mut s: State, text: str) {
+    let cols: Vec<ColumnSpec> = []
+    for line in text.lines() {
+        let part = line.split("|")
+        if part.len() < 2u64 { continue }
+        let key = part[0].clone()
+        let value = part[1].trim().clone()
+        if key == "theme" {
+            s.theme = if value == "light" { .Light } else if value == "dark" { .Dark } else { .System }
+        } else if key == "top" {
+            s.on_top = value == "1"
+        } else if key == "speed" {
+            // A paused table would open empty-looking, so it starts at the usual pace.
+            s.speed = if value == "fast" { .High } else if value == "slow" { .Low } else { .Normal }
+        } else if key == "view" {
+            s.mode = if value == "grouped" { .Grouped } else if value == "tree" { .Tree } else { .List }
+        } else if key == "span" {
+            let n = number_in(value)
+            if n >= 60u64 && n <= HISTORY { s.span = n }
+        } else if key == "column" && part.len() >= 4u64 {
+            let usual = default_columns()
+            for i in 0..usual.len() {
+                if column_title(usual[i].column) != value { continue }
+                let width = number_in(part[2].clone())
+                cols.push(ColumnSpec {
+                    column: usual[i].column,
+                    width: if width >= 48u64 && width <= 180u64 { width.to_f32() } else { usual[i].width },
+                    shown: part[3].trim() == "1",
+                })
+            }
+        } else if key == "rule" && part.len() >= 4u64 {
+            s.rules.push(Rule { name: value, priority: number_in(part[2].clone()).to_u32(), efficiency: part[3].trim() == "1" })
+        }
+    }
+    // A file from before a column existed would lose it, so only a complete set is taken.
+    if cols.len() == default_columns().len() { s.columns = move cols }
+}
+
+pub fn rule_for(s: State, name: str) -> Option<u64> {
+    let wanted = std.text.ascii_lower_str(name)
+    for i in 0..s.rules.len() {
+        if std.text.ascii_lower_str(s.rules[i].name) == wanted { return .Some(i) }
+    }
+    .None
+}
+
+/// Keeps the given setting for a program, or forgets it when it was already kept.
+pub fn toggle_rule(mut s: State, move name: str, priority: u32, efficiency: bool) {
+    let kept: Vec<Rule> = []
+    let had = rule_for(s, name) is .Some(_)
+    let wanted = std.text.ascii_lower_str(name)
+    for i in 0..s.rules.len() {
+        if std.text.ascii_lower_str(s.rules[i].name) != wanted {
+            kept.push(Rule { name: s.rules[i].name.clone(), priority: s.rules[i].priority, efficiency: s.rules[i].efficiency })
+        }
+    }
+    if !had { kept.push(Rule { name, priority, efficiency }) }
+    s.rules = move kept
+}

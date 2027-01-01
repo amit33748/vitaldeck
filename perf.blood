@@ -1,0 +1,153 @@
+namespace taskman
+
+// Disk, network, GPU and per-processor figures from Windows performance counters.
+
+pub shareable extern service PdhSys {
+    fn open_query(source: u64, user: u64, mut query: u64) -> u32 = "PdhOpenQueryW";
+    fn add_counter(query: u64, @ptr path: [u16], user: u64, mut counter: u64) -> u32 = "PdhAddEnglishCounterW";
+    fn collect(query: u64) -> u32 = "PdhCollectQueryData";
+    fn counter_array(counter: u64, format: u32, mut size: u32, mut count: u32, items: u64) -> u32 = "PdhGetFormattedCounterArrayW";
+}
+
+/// Counter handles, opened once. Zero means that counter does not exist on this machine.
+@derive(Copy)
+pub struct Counters {
+    pub query: u64
+    pub cores: u64
+    pub disk_idle: u64
+    pub disk_read: u64
+    pub disk_write: u64
+    pub net_in: u64
+    pub net_out: u64
+    pub gpu: u64
+    pub gpu_memory: u64
+    pub gpu_shared: u64
+    pub thermal: u64
+    pub disk_response: u64
+    pub net_speed: u64
+    pub cpu_speed: u64
+    pub standby: u64
+    pub standby_reserve: u64
+    pub standby_core: u64
+    pub modified: u64
+}
+
+/// One counter instance: a core, a disk, an adapter or a GPU engine.
+pub struct Reading {
+    pub name: str
+    pub value: f64
+}
+
+pub struct Devices {
+    pub cores: Vec<Reading>
+    pub disk_idle: Vec<Reading>
+    pub disk_read: Vec<Reading>
+    pub disk_write: Vec<Reading>
+    pub net_in: Vec<Reading>
+    pub net_out: Vec<Reading>
+    pub gpu: Vec<Reading>
+    pub gpu_memory: Vec<Reading>
+    pub gpu_shared: Vec<Reading>
+    pub thermal: Vec<Reading>
+    pub disk_response: Vec<Reading>
+    pub net_speed: Vec<Reading>
+    pub cpu_speed: Vec<Reading>
+    pub standby: Vec<Reading>
+    pub standby_reserve: Vec<Reading>
+    pub standby_core: Vec<Reading>
+    pub modified: Vec<Reading>
+}
+
+const PDH_ITEM: u64 = 24u64
+
+fn add(query: u64, path: str) -> u64 needs { PdhSys } {
+    let p = wz(path)
+    let counter: u64 = 0u64
+    if PdhSys.add_counter(query, p.view_of(), 0u64, mut counter) != 0u32 { return 0u64 }
+    counter
+}
+
+pub fn open_counters() -> Counters needs { PdhSys } {
+    let query: u64 = 0u64
+    if PdhSys.open_query(0u64, 0u64, mut query) != 0u32 {
+        return Counters {
+            query: 0u64, cores: 0u64, disk_idle: 0u64, disk_read: 0u64, disk_write: 0u64,
+            net_in: 0u64, net_out: 0u64, gpu: 0u64, gpu_memory: 0u64, gpu_shared: 0u64, thermal: 0u64,
+            disk_response: 0u64, net_speed: 0u64, cpu_speed: 0u64, standby: 0u64, standby_reserve: 0u64,
+            standby_core: 0u64, modified: 0u64,
+        }
+    }
+    let c = Counters {
+        query,
+        cores: add(query, "\\Processor Information(*)\\% Processor Time"),
+        disk_idle: add(query, "\\PhysicalDisk(*)\\% Idle Time"),
+        disk_read: add(query, "\\PhysicalDisk(*)\\Disk Read Bytes/sec"),
+        disk_write: add(query, "\\PhysicalDisk(*)\\Disk Write Bytes/sec"),
+        net_in: add(query, "\\Network Interface(*)\\Bytes Received/sec"),
+        net_out: add(query, "\\Network Interface(*)\\Bytes Sent/sec"),
+        gpu: add(query, "\\GPU Engine(*)\\Utilization Percentage"),
+        gpu_memory: add(query, "\\GPU Adapter Memory(*)\\Dedicated Usage"),
+        gpu_shared: add(query, "\\GPU Adapter Memory(*)\\Shared Usage"),
+        thermal: add(query, "\\Thermal Zone Information(*)\\Temperature"),
+        disk_response: add(query, "\\PhysicalDisk(*)\\Avg. Disk sec/Transfer"),
+        net_speed: add(query, "\\Network Interface(*)\\Current Bandwidth"),
+        cpu_speed: add(query, "\\Processor Information(*)\\% Processor Performance"),
+        standby: add(query, "\\Memory\\Standby Cache Normal Priority Bytes"),
+        standby_reserve: add(query, "\\Memory\\Standby Cache Reserve Bytes"),
+        standby_core: add(query, "\\Memory\\Standby Cache Core Bytes"),
+        modified: add(query, "\\Memory\\Modified Page List Bytes"),
+    }
+    // Rate counters need a first collection to measure from.
+    let _ = PdhSys.collect(query)
+    c
+}
+
+fn read_array(counter: u64) -> Vec<Reading> needs { PdhSys, MemSys } {
+    let out: Vec<Reading> = []
+    if counter == 0u64 { return out }
+    let size: u32 = 0u32
+    let count: u32 = 0u32
+    // PDH_FMT_DOUBLE = 0x200. The first call only reports the size needed.
+    let _ = PdhSys.counter_array(counter, 0x200u32, mut size, mut count, 0u64)
+    if size == 0u32 { return out }
+    let raw = mem_alloc(size.to_u64())
+    if raw == 0u64 { return out }
+    defer { mem_free(raw) }
+    if PdhSys.counter_array(counter, 0x200u32, mut size, mut count, raw) != 0u32 { return out }
+    let block = mem_read(raw, size.to_u64())
+    let b = block.view_of()
+    for i in 0..count.to_u64() {
+        let at = i * PDH_ITEM
+        // Item: name pointer, status, padding, double. Status 0 or 1 carries a valid value.
+        if u32_at(b, at + 8u64) <= 1u32 {
+            out.push(Reading {
+                name: wide_ptr(b, raw, u64_at(b, at), 256u64),
+                value: std.f64.from_bits(u64_at(b, at + 16u64)),
+            })
+        }
+    }
+    out
+}
+
+pub fn read_devices(c: Counters) -> Devices needs { PdhSys, MemSys } {
+    if c.query != 0u64 { let _ = PdhSys.collect(c.query) }
+    Devices {
+        cores: read_array(c.cores),
+        disk_idle: read_array(c.disk_idle),
+        disk_read: read_array(c.disk_read),
+        disk_write: read_array(c.disk_write),
+        net_in: read_array(c.net_in),
+        net_out: read_array(c.net_out),
+        gpu: read_array(c.gpu),
+        gpu_memory: read_array(c.gpu_memory),
+        gpu_shared: read_array(c.gpu_shared),
+        thermal: read_array(c.thermal),
+        disk_response: read_array(c.disk_response),
+        net_speed: read_array(c.net_speed),
+        cpu_speed: read_array(c.cpu_speed),
+        standby: read_array(c.standby),
+        standby_reserve: read_array(c.standby_reserve),
+        standby_core: read_array(c.standby_core),
+        modified: read_array(c.modified),
+    }
+}

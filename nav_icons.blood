@@ -1,0 +1,192 @@
+namespace taskman
+
+// The sidebar's line icons, drawn here so they share one weight and colour.
+
+/// A thick line with round ends.
+@derive(Copy)
+struct Stroke {
+    x1: f32
+    y1: f32
+    x2: f32
+    y2: f32
+    half: f32
+}
+
+/// A circle: filled when `half` is zero, otherwise a ring.
+@derive(Copy)
+struct Disc {
+    x: f32
+    y: f32
+    r: f32
+    half: f32
+}
+
+const ACCENT_R: u8 = 178u8
+const ACCENT_G: u8 = 112u8
+const ACCENT_B: u8 = 28u8
+
+fn line(x1: f32, y1: f32, x2: f32, y2: f32) -> Stroke {
+    Stroke { x1, y1, x2, y2, half: 1.5 }
+}
+
+fn on_stroke(s: Stroke, x: f32, y: f32) -> bool {
+    let dx = s.x2 - s.x1
+    let dy = s.y2 - s.y1
+    let length = dx * dx + dy * dy
+    let raw: f32 = if length > 0.0 { ((x - s.x1) * dx + (y - s.y1) * dy) / length } else { 0.0 }
+    let t: f32 = if raw < 0.0 { 0.0 } else if raw > 1.0 { 1.0 } else { raw }
+    let ex = x - s.x1 - t * dx
+    let ey = y - s.y1 - t * dy
+    ex * ex + ey * ey <= s.half * s.half
+}
+
+fn on_disc(d: Disc, x: f32, y: f32) -> bool {
+    let square = (x - d.x) * (x - d.x) + (y - d.y) * (y - d.y)
+    if d.half == 0.0 { return square <= d.r * d.r }
+    square <= (d.r + d.half) * (d.r + d.half) && square >= (d.r - d.half) * (d.r - d.half)
+}
+
+/// 32 by 32 straight-alpha pixels; edges are smoothed with nine samples a pixel.
+fn raster(strokes: Vec<Stroke>, discs: Vec<Disc>) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for py in 0..ICON_SIDE {
+        for px in 0..ICON_SIDE {
+            let hits: u32 = 0u32
+            for sy in 0..3u64 {
+                for sx in 0..3u64 {
+                    let x = px.to_f32() + (sx.to_f32() + 0.5) / 3.0
+                    let y = py.to_f32() + (sy.to_f32() + 0.5) / 3.0
+                    let inside = false
+                    for k in 0..strokes.len() {
+                        if on_stroke(strokes[k], x, y) { inside = true; break }
+                    }
+                    for k in 0..discs.len() {
+                        if inside { break }
+                        inside = on_disc(discs[k], x, y)
+                    }
+                    if inside { hits += 1u32 }
+                }
+            }
+            out.push(ACCENT_R)
+            out.push(ACCENT_G)
+            out.push(ACCENT_B)
+            out.push((hits * 255u32 / 9u32).to_u8())
+        }
+    }
+    out
+}
+
+fn processes_icon() -> Vec<u8> {
+    let strokes: Vec<Stroke> = []
+    let discs: Vec<Disc> = []
+    for k in 0..3u64 {
+        let y = 8.0 + 8.0 * k.to_f32()
+        discs.push(Disc { x: 6.0, y, r: 2.2, half: 0.0 })
+        strokes.push(line(13.0, y, 27.0, y))
+    }
+    raster(strokes, discs)
+}
+
+fn performance_icon() -> Vec<u8> {
+    raster([line(3.0, 18.0, 9.0, 18.0), line(9.0, 18.0, 13.0, 7.0), line(13.0, 7.0, 19.0, 26.0),
+        line(19.0, 26.0, 23.0, 16.0), line(23.0, 16.0, 29.0, 16.0)], [])
+}
+
+fn history_icon() -> Vec<u8> {
+    raster([line(16.0, 16.0, 16.0, 9.0), line(16.0, 16.0, 21.0, 19.0)], [Disc { x: 16.0, y: 16.0, r: 12.0, half: 1.5 }])
+}
+
+fn startup_icon() -> Vec<u8> {
+    raster([line(11.0, 7.0, 25.0, 16.0), line(25.0, 16.0, 11.0, 25.0), line(11.0, 25.0, 11.0, 7.0)], [])
+}
+
+fn users_icon() -> Vec<u8> {
+    raster([line(6.0, 27.0, 8.0, 22.0), line(8.0, 22.0, 13.0, 19.5), line(13.0, 19.5, 19.0, 19.5),
+        line(19.0, 19.5, 24.0, 22.0), line(24.0, 22.0, 26.0, 27.0)], [Disc { x: 16.0, y: 10.0, r: 5.0, half: 1.5 }])
+}
+
+fn services_icon() -> Vec<u8> {
+    raster([
+        line(16.0, 3.0, 16.0, 7.0), line(16.0, 25.0, 16.0, 29.0), line(3.0, 16.0, 7.0, 16.0), line(25.0, 16.0, 29.0, 16.0),
+        line(6.8, 6.8, 9.6, 9.6), line(22.4, 22.4, 25.2, 25.2), line(6.8, 25.2, 9.6, 22.4), line(22.4, 9.6, 25.2, 6.8),
+    ], [Disc { x: 16.0, y: 16.0, r: 8.5, half: 1.6 }, Disc { x: 16.0, y: 16.0, r: 2.5, half: 0.0 }])
+}
+
+fn devices_icon() -> Vec<u8> {
+    let strokes: Vec<Stroke> = [line(9.0, 9.0, 23.0, 9.0), line(23.0, 9.0, 23.0, 23.0), line(23.0, 23.0, 9.0, 23.0),
+        line(9.0, 23.0, 9.0, 9.0)]
+    for k in 0..2u64 {
+        let at = 13.0 + 6.0 * k.to_f32()
+        strokes.push(line(at, 4.0, at, 9.0))
+        strokes.push(line(at, 23.0, at, 28.0))
+        strokes.push(line(4.0, at, 9.0, at))
+        strokes.push(line(23.0, at, 28.0, at))
+    }
+    raster(strokes, [])
+}
+
+fn settings_icon() -> Vec<u8> {
+    let strokes: Vec<Stroke> = []
+    for k in 0..3u64 {
+        let y = 8.0 + 8.0 * k.to_f32()
+        strokes.push(line(5.0, y, 27.0, y))
+    }
+    raster(strokes, [Disc { x: 12.0, y: 8.0, r: 3.5, half: 0.0 }, Disc { x: 21.0, y: 16.0, r: 3.5, half: 0.0 },
+        Disc { x: 10.0, y: 24.0, r: 3.5, half: 0.0 }])
+}
+
+/// Every sidebar icon under the key the view looks it up by.
+pub fn nav_icons() -> Vec<Pixels> {
+    [
+        Pixels { path: "nav:processes", rgba: processes_icon() },
+        Pixels { path: "nav:performance", rgba: performance_icon() },
+        Pixels { path: "nav:history", rgba: history_icon() },
+        Pixels { path: "nav:startup", rgba: startup_icon() },
+        Pixels { path: "nav:users", rgba: users_icon() },
+        Pixels { path: "nav:services", rgba: services_icon() },
+        Pixels { path: "nav:devices", rgba: devices_icon() },
+        Pixels { path: "nav:settings", rgba: settings_icon() },
+    ]
+}
+
+/// An uploaded icon by key; none until it has reached the window.
+pub fn icon_of(s: State, key: str) -> ui.ImageId {
+    ui.ImageId { raw: s.icons.lookup(key) ?? 0u32 }
+}
+
+/// A device class's own icon, or the sidebar's chip where Windows gives none.
+pub fn device_art(s: State, key: str) -> ui.ImageId {
+    let own = icon_of(s, key)
+    if own.is_none() { icon_of(s, "nav:devices") } else { own }
+}
+
+/// A 16 point icon in a fixed slot, which stays empty when there is none.
+pub fn icon_slot(mut v: ui.View<Msg>, id: ui.ImageId) {
+    v.row("icon", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center }) { mut v =>
+        if !id.is_none() { v.image("i", ui.Size { w: 16.0, h: 16.0 }, id) }
+    }
+}
+
+/// The program a command line starts, without quotes or arguments.
+pub fn program_of(command: str) -> str {
+    let text = command.trim()
+    if text.starts_with("\"") {
+        let parts = text.split("\"")
+        return if parts.len() > 1u64 { parts[1].clone() } else { "" }
+    }
+    let parts = text.split(".exe")
+    if parts.len() > 1u64 { return "${parts[0]}.exe" }
+    let upper = text.split(".EXE")
+    if upper.len() > 1u64 { return "${upper[0]}.EXE" }
+    text.clone()
+}
+
+/// A registry `IconPath` such as `C:\x.dll,-27`, as the file and the index in it.
+pub fn icon_source(text: str) -> (str, i32) {
+    let parts = text.split(",")
+    if parts.len() < 2u64 { return (text.clone(), 0i32) }
+    let n = std.text.parse_i64(parts[1].trim()) catch { _ => 0i64 }
+    let size: u32 = if n < 0i64 { (0i64 - n).to_u64().to_u32() } else { n.to_u64().to_u32() }
+    let index = size.to_i32()
+    (parts[0].clone(), if n < 0i64 { 0i32 - index } else { index })
+}

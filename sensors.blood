@@ -1,0 +1,47 @@
+namespace taskman
+
+// Temperatures from the board's management controller. sensors.ps1 reads them (administrators
+// only) and writes lines this file understands: "temp|name|tenths of a degree" or "status|text".
+
+pub struct BoardTemp {
+    pub name: str
+    pub celsius: f32
+}
+
+pub fn parse_sensors(text: str) -> (Vec<BoardTemp>, str) {
+    let bytes: [u8] = text
+    let readings: Vec<BoardTemp> = []
+    let note = ""
+    let start: u64 = 0u64
+    for end in 0..(bytes.len() + 1u64) {
+        if end < bytes.len() && bytes[end] != '\n' { continue }
+        let line = std.text.from_utf8_lossy(bytes[start..end])
+        start = end + 1u64
+        let l: [u8] = line
+        if l.len() < 6u64 { continue }
+        let head = std.text.from_utf8_lossy(l[0u64..5u64])
+        if head == "statu" && l.len() > 7u64 {
+            note = std.text.from_utf8_lossy(l[7u64..l.len()])
+        }
+        if head != "temp|" { continue }
+        let cut = l.len() - 1u64
+        while cut > 5u64 && l[cut] != '|' { cut -= 1u64 }
+        if cut <= 5u64 { continue }
+        let number = std.text.from_utf8_lossy(l[(cut + 1u64)..l.len()])
+        let tenths = std.text.parse_i64(number.trim()) catch { _ => 100000i64 }
+        if tenths == 100000i64 { continue }
+        readings.push(BoardTemp { name: std.text.from_utf8_lossy(l[5u64..cut]), celsius: tenths.to_f32() / 10.0 })
+    }
+    (readings, note)
+}
+
+/// The hottest processor, or zero when none is known. "Margin" sensors count down from the limit
+/// and are not temperatures.
+pub fn cpu_celsius(readings: [BoardTemp]) -> f32 {
+    let top: f32 = 0.0
+    for i in 0..readings.len() {
+        let name = std.text.ascii_lower_str(readings[i].name.clone())
+        if name.contains("cpu") && !name.contains("margin") && readings[i].celsius > top { top = readings[i].celsius }
+    }
+    top
+}

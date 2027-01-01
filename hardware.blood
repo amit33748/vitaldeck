@@ -1,0 +1,276 @@
+namespace taskman
+
+// Fixed facts about the machine, plus GPU temperature, which comes from the display driver.
+
+pub shareable extern service HwSys {
+    fn processor_info(relation: u32, buf: u64, mut len: u32) -> i32 = "GetLogicalProcessorInformationEx";
+    fn firmware(provider: u32, table: u32, buf: u64, size: u32) -> u32 = "GetSystemFirmwareTable";
+    fn installed_kb(mut kb: u64) -> i32 = "GetPhysicallyInstalledSystemMemory";
+    fn disk_space(@ptr root: [u16], mut free_to_caller: u64, mut total: u64, mut free: u64) -> i32 = "GetDiskFreeSpaceExW";
+    fn enum_adapters(args: u64) -> u32 = "D3DKMTEnumAdapters2";
+    fn query_adapter(args: u64) -> u32 = "D3DKMTQueryAdapterInfo";
+    fn close_adapter(@ptr handle: [u8]) -> u32 = "D3DKMTCloseAdapter";
+    fn write(dst: u64, @ptr src: [u8], n: std.ffi.CSize) -> u64 = "memmove";
+    fn open_device(@ptr path: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn device_control(h: u64, code: u32, input: u64, in_size: u32, output: u64, out_size: u32, mut got: u32, overlapped: u64) -> i32 = "DeviceIoControl";
+    fn adapters(family: u32, flags: u32, reserved: u64, buf: u64, mut size: u32) -> u32 = "GetAdaptersAddresses";
+    fn feature(id: u32) -> i32 = "IsProcessorFeaturePresent";
+}
+
+pub struct CpuInfo {
+    pub sockets: u32
+    pub cores: u32
+    pub l1: u64
+    pub l2: u64
+    pub l3: u64
+    pub base_mhz: u32
+    /// Virtualization is switched on in the firmware.
+    pub virtualization: bool = false
+}
+
+pub struct MemInfo {
+    /// Bytes fitted according to the firmware; zero when unknown.
+    pub installed: u64
+    pub slots_total: u32
+    pub slots_used: u32
+    pub speed_mts: u32
+    pub form: str
+}
+
+pub struct GpuCard {
+    pub handle: u32
+    pub name: str
+    /// Degrees Celsius; zero when the driver reports none.
+    pub celsius: f32
+    pub fan_rpm: u32
+    /// The adapter id as the performance counters spell it.
+    pub luid: str
+    pub memory_total: u64
+    pub usage: f32 = 0.0
+    pub memory: u64 = 0u64
+    pub shared: u64 = 0u64
+    pub history: Vec<f32> = []
+    /// Current load of each engine type, ready to show.
+    pub engines: str = ""
+    pub driver: str = ""
+}
+
+pub fn cpu_info() -> CpuInfo needs { HwSys, MemSys, RegSys } {
+    let info = CpuInfo {
+        sockets: 0u32, cores: 0u32, l1: 0u64, l2: 0u64, l3: 0u64,
+        base_mhz: reg_number(HKLM, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0", "~MHz"),
+    }
+    // PF_VIRT_FIRMWARE_ENABLED = 21.
+    info.virtualization = HwSys.feature(21u32) != 0i32
+    let len: u32 = 0u32
+    // 0xFFFF = every relationship. The first call reports the size.
+    let _ = HwSys.processor_info(0xFFFFu32, 0u64, mut len)
+    if len == 0u32 { return info }
+    let raw = mem_alloc(len.to_u64())
+    if raw == 0u64 { return info }
+    defer { mem_free(raw) }
+    if HwSys.processor_info(0xFFFFu32, raw, mut len) == 0i32 { return info }
+    let block = mem_read(raw, len.to_u64())
+    let b = block.view_of()
+    let at: u64 = 0u64
+    while at + 8u64 <= b.len() {
+        let relation = u32_at(b, at)
+        let size = u32_at(b, at + 4u64).to_u64()
+        if size == 0u64 { break }
+        match relation {
+            0u32 => info.cores += 1u32
+            3u32 => info.sockets += 1u32
+            2u32 => {
+                let level = b[at + 8u64]
+                let bytes = u32_at(b, at + 12u64).to_u64()
+                if level == 1u8 { info.l1 += bytes }
+                if level == 2u8 { info.l2 += bytes }
+                if level == 3u8 { info.l3 += bytes }
+            }
+            _ => {}
+        }
+        at += size
+    }
+    info
+}
+
+fn form_name(code: u8) -> str {
+    match code {
+        9u8 => "DIMM"
+        13u8 => "SODIMM"
+        11u8 => "Row of chips"
+        12u8 => "TSOP"
+        _ => "Other"
+    }
+}
+
+/// Reads the SMBIOS memory-device records (type 17).
+pub fn mem_info() -> MemInfo needs { HwSys, MemSys } {
+    let info = MemInfo { installed: 0u64, slots_total: 0u32, slots_used: 0u32, speed_mts: 0u32, form: "" }
+    let kb: u64 = 0u64
+    if HwSys.installed_kb(mut kb) != 0i32 { info.installed = kb * 1024u64 }
+    // 'RSMB'
+    let size = HwSys.firmware(0x5253_4D42u32, 0u32, 0u64, 0u32)
+    if size == 0u32 { return info }
+    let raw = mem_alloc(size.to_u64())
+    if raw == 0u64 { return info }
+    defer { mem_free(raw) }
+    if HwSys.firmware(0x5253_4D42u32, 0u32, raw, size) == 0u32 { return info }
+    let block = mem_read(raw, size.to_u64())
+    let b = block.view_of()
+    let at: u64 = 8u64
+    while at + 4u64 <= b.len() {
+        let kind = b[at]
+        let len = b[at + 1u64].to_u64()
+        if len < 4u64 || kind == 127u8 { break }
+        if kind == 17u8 && len >= 0x17u64 {
+            info.slots_total += 1u32
+            if u16_at(b, at + 0x0Cu64) != 0u16 {
+                info.slots_used += 1u32
+                info.form = form_name(b[at + 0x0Eu64])
+                let speed = u16_at(b, at + 0x15u64).to_u32()
+                let set: u32 = if len >= 0x22u64 { u16_at(b, at + 0x20u64).to_u32() } else { 0u32 }
+                info.speed_mts = if set > 0u32 { set } else { speed }
+            }
+        }
+        // The formatted part is followed by strings ending in a double NUL.
+        let next = at + len
+        while next + 1u64 < b.len() && !(b[next] == 0u8 && b[next + 1u64] == 0u8) { next += 1u64 }
+        at = next + 2u64
+    }
+    info
+}
+
+/// Total and free bytes of the drive `letter` (like `C:`).
+pub fn drive_space(letter: str) -> (u64, u64) needs { HwSys } {
+    let root = wz("${letter}\\")
+    let mine: u64 = 0u64
+    let total: u64 = 0u64
+    let free: u64 = 0u64
+    if HwSys.disk_space(root.view_of(), mut mine, mut total, mut free) == 0i32 { return (0u64, 0u64) }
+    (total, free)
+}
+
+fn put_u32(mut b: Vec<u8>, at: u64, value: u32) {
+    for i in 0..4u64 { b[at + i] = ((value >> (i.to_u32() * 8u32)) & 0xFFu32).to_u8() }
+}
+
+fn put_u64(mut b: Vec<u8>, at: u64, value: u64) {
+    for i in 0..8u64 { b[at + i] = ((value >> (i * 8u64)) & 0xFFu64).to_u8() }
+}
+
+fn zeros(n: u64) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for _i in 0..n { v.push(0u8) }
+    v
+}
+
+fn write_mem(addr: u64, bytes: Vec<u8>) needs { HwSys } {
+    let _ = HwSys.write(addr, bytes.view_of(), std.ffi.CSize.from_u64(bytes.len()))
+}
+
+/// Runs one D3DKMTQueryAdapterInfo query and returns `size` bytes of answer.
+fn adapter_query(handle: u32, kind: u32, size: u64) -> Option<std.bytes.Bytes> needs { HwSys, MemSys } {
+    let data = mem_alloc(size)
+    let args = mem_alloc(24u64)
+    defer { mem_free(data); mem_free(args) }
+    if data == 0u64 || args == 0u64 { return .None }
+    // D3DKMT_QUERYADAPTERINFO { handle, type, data pointer, data size }
+    let a = zeros(24u64)
+    put_u32(mut a, 0u64, handle)
+    put_u32(mut a, 4u64, kind)
+    put_u64(mut a, 8u64, data)
+    put_u32(mut a, 16u64, size.to_u32())
+    write_mem(args, a)
+    if HwSys.query_adapter(args) != 0u32 { return .None }
+    .Some(mem_read(data, size))
+}
+
+fn hex8(value: u32) -> str {
+    let digits: [u8] = "0123456789ABCDEF"
+    let out: Vec<u8> = []
+    for i in 0..8u32 {
+        out.push(digits[((value >> ((7u32 - i) * 4u32)) & 0xFu32).to_u64()])
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Releases the handle that listing an adapter opened.
+pub fn close_card(handle: u32) needs { HwSys } {
+    let args = zeros(4u64)
+    put_u32(mut args, 0u64, handle)
+    let _ = HwSys.close_adapter(args.view_of())
+}
+
+/// Graphics adapters that can render, in the order Windows numbers them.
+pub fn gpu_cards() -> Vec<GpuCard> needs { HwSys, MemSys } {
+    let out: Vec<GpuCard> = []
+    let slots: u64 = 32u64
+    let list = mem_alloc(slots * 20u64)
+    let args = mem_alloc(16u64)
+    defer { mem_free(list); mem_free(args) }
+    if list == 0u64 || args == 0u64 { return out }
+    // D3DKMT_ENUMADAPTERS2 { count, padding, adapter array pointer }
+    let a = zeros(16u64)
+    put_u32(mut a, 0u64, slots.to_u32())
+    put_u64(mut a, 8u64, list)
+    write_mem(args, a)
+    if HwSys.enum_adapters(args) != 0u32 { return out }
+    let count = u32_at(mem_read(args, 4u64).view_of(), 0u64).to_u64()
+    let items = mem_read(list, slots * 20u64)
+    // Windows lists only adapters that can render, numbered by PCI bus. Each key here is
+    // the bus and the adapter's place in the list.
+    let keys: Vec<u64> = []
+    for i in 0..count {
+        if i >= slots { break }
+        let handle = u32_at(items.view_of(), i * 20u64)
+        // 15 = adapter type flags: bit 0 can render, bit 2 is a software device.
+        let flags: u32 = if adapter_query(handle, 15u32, 4u64) is .Some(t) { u32_at(t.view_of(), 0u64) } else { 0u32 }
+        if (flags & 1u32) == 0u32 || (flags & 4u32) != 0u32 {
+            close_card(handle)
+            continue
+        }
+        // 6 = adapter address: bus, device, function.
+        let bus: u64 = if adapter_query(handle, 6u32, 12u64) is .Some(at) { u32_at(at.view_of(), 0u64).to_u64() } else { 256u64 }
+        keys.push((if bus > 256u64 { 256u64 } else { bus }) * 64u64 + i)
+    }
+    for k in 0..(257u64 * 64u64) {
+        let found = false
+        for j in 0..keys.len() {
+            if keys[j] == k { found = true }
+        }
+        if !found { continue }
+        let i = k % 64u64
+        let handle = u32_at(items.view_of(), i * 20u64)
+        // 8 = adapter registry info (four 260-character strings; the first is the name).
+        let .Some(reg) = adapter_query(handle, 8u32, 2080u64) else {
+            close_card(handle)
+            continue
+        }
+        let name = wide_at(reg.view_of(), 0u64, 260u64)
+        if name.is_empty() {
+            close_card(handle)
+            continue
+        }
+        // D3DKMT_ADAPTERINFO: handle, LUID low part, LUID high part, ...
+        let low = u32_at(items.view_of(), i * 20u64 + 4u64)
+        let high = u32_at(items.view_of(), i * 20u64 + 8u64)
+        let luid = "luid_0x${hex8(high)}_0x${hex8(low)}"
+        // 3 = segment sizes; the first value is the dedicated video memory.
+        let memory_total: u64 = 0u64
+        if adapter_query(handle, 3u32, 24u64) is .Some(sizes) { memory_total = u64_at(sizes.view_of(), 0u64) }
+        out.push(GpuCard { handle, name, celsius: 0.0, fan_rpm: 0u32, luid, memory_total })
+    }
+    out
+}
+
+/// Re-reads temperature and fan speed.
+pub fn read_thermals(mut cards: Vec<GpuCard>) needs { HwSys, MemSys } {
+    for i in 0..cards.len() {
+        // 62 = ADAPTERPERFDATA: fan RPM at 48, temperature in tenths of a degree at 56.
+        if adapter_query(cards[i].handle, 62u32, 64u64) is .Some(data) {
+            cards[i].fan_rpm = u32_at(data.view_of(), 48u64)
+            cards[i].celsius = u32_at(data.view_of(), 56u64).to_f32() / 10.0
+        }
+    }
+}

@@ -1,0 +1,268 @@
+namespace taskman
+
+// The Processes page: table, toolbar, details panel and the end-task confirmation.
+
+fn process_row(mut v: ui.View<Msg>, s: State, line: Line, cols: Vec<ColumnSpec>) {
+    let p = palette(s.dark)
+    let i = line.index
+    let r_pid = s.rows[i].pid
+    let head = line.count > 1u64
+    let lit = !head && (if s.multi { is_marked(s, r_pid) } else { r_pid == s.selected })
+    let base = row_style(mut v, p, lit)
+    let name = ink(mut v, p.text, 13.0, if head { FACE_UI_SEMI } else { FACE_UI })
+    let dim = number(mut v, p.muted, 12.5)
+    let label = if head {
+        "${s.rows[i].name}  (${line.count})"
+    } else if s.rows[i].suspended {
+        "${s.rows[i].name}  (suspended)"
+    } else if !s.rows[i].title.is_empty() {
+        "${s.rows[i].name}  ·  ${s.rows[i].title}"
+    } else {
+        s.rows[i].name.clone()
+    }
+    let indent = 8.0 + 18.0 * line.depth.to_f32()
+    // A head and its first member are the same process, so their keys must differ.
+    let key = r_pid.to_u64() * 2u64 + (if head { 1u64 } else { 0u64 })
+    v.row_at("p", key, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 6.0, style: base, pad: ui.Insets.xy(indent, 0.0) }) { mut v =>
+        v.row("icon", ui.Box { w: .Fixed(18.0), h: .Fixed(18.0), align: .Center }) { mut v =>
+            if !s.rows[i].icon.is_none() { v.image("i", ui.Size { w: 16.0, h: 16.0 }, s.rows[i].icon) }
+        }
+        v.text_box("name", label, .Fill, .Hug, name)
+        let hint = if head { "" } else { leak_hint(s.rows[i].mem_trail.view_of(), s.rows[i].handles) }
+        if !hint.is_empty() {
+            let warn = ink(mut v, p.danger, 11.5, FACE_UI_SEMI)
+            v.text("leak", "Leak?", warn)
+        }
+        for k in 0..cols.len() {
+            if !cols[k].shown { continue }
+            let w = cols[k].width
+            match cols[k].column {
+                .Pid => v.text_box("pid", if head { "" } else { "${r_pid}" }, .Fixed(w), .Hug, dim)
+                .Cpu => cell(mut v, p, "cpu", "${one_decimal(line.cpu)}%", w, p.cpu, line.cpu / 5.0)
+                .Memory => cell(mut v, p, "mem", bytes_text(line.memory), w, p.mem, line.memory.to_f32() / 1073741824.0)
+                .Disk => cell(mut v, p, "disk", rate_text(line.disk), w, p.disk, line.disk.to_f32() / 10485760.0)
+                .Gpu => cell(mut v, p, "gpu", "${one_decimal(line.gpu)}%", w, p.gpu, line.gpu / 25.0)
+                .Threads => v.text_box("thr", "${line.threads}", .Fixed(w), .Hug, dim)
+                .Network => v.text_box("net", if s.admin { rate_text(line.net) } else { "Admin" }, .Fixed(w), .Hug, dim)
+                .Trend => trail(mut v, p, s.rows[i].cpu_trail.view_of(), w)
+            }
+        }
+    }
+    v.on_click(if head { Msg.ToggleGroup(s.rows[i].name.clone()) } else { Msg.Select(r_pid) })
+}
+
+/// A row's recent CPU use as a small line, scaled to its own peak (at least 5%).
+fn trail(mut v: ui.View<Msg>, p: Pal, values: [f32], w: f32) {
+    let top: f32 = 5.0
+    for k in 0..values.len() { if values[k] > top { top = values[k] } }
+    chart(mut v, p, "trend", values, w, 22.0, p.cpu, top, false, 40u64)
+}
+
+fn column_panel(mut v: ui.View<Msg>, s: State, cols: Vec<ColumnSpec>) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 8.0, pad: ui.Insets.all(8.0) })
+    let hint = ink(mut v, p.muted, 12.0, FACE_UI)
+    v.col("columns", ui.Box { gap: 6.0, style: bar }) { mut v =>
+        v.text("hint", "Show or hide a column, move it left (<), or make it narrower (-) or wider (+).", hint)
+        for line in 0..2u64 {
+            v.row_at("line", line, ui.Box { gap: 14.0 }) { mut v =>
+                for k in (line * 4u64)..(line * 4u64 + 4u64) {
+                    if k >= cols.len() { break }
+                    let c = cols[k].column
+                    v.row_at("c", k, ui.Box { gap: 3.0 }) { mut v =>
+                        toggle(mut v, p, "on", column_title(c), 78.0, cols[k].shown, .ToggleColumn(c))
+                        button(mut v, p, "left", "<", 28.0, p.text, p.raised, .ColumnLeft(c))
+                        button(mut v, p, "less", "-", 28.0, p.text, p.raised, .ColumnWidth(c, false))
+                        button(mut v, p, "more", "+", 28.0, p.text, p.raised, .ColumnWidth(c, true))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn fact(mut v: ui.View<Msg>, p: Pal, key: str, label: str, value: str) {
+    let l = ink(mut v, p.muted, 12.0, FACE_UI)
+    let t = ink(mut v, p.text, 12.5, FACE_UI)
+    v.row(key, ui.Box { gap: 8.0 }) { mut v =>
+        v.text_box("l", label, .Fixed(86.0), .Hug, l)
+        v.text_box("v", value, .Fill, .Hug, t)
+    }
+}
+
+fn affinity_grid(mut v: ui.View<Msg>, p: Pal, mask: u64, system: u64) {
+    for line in 0..8u64 {
+        if (system >> (line.to_u32() * 8u32)) == 0u64 { break }
+        v.row_at("cores", line, ui.Box { gap: 3.0 }) { mut v =>
+            for k in 0..8u64 {
+                let core = line * 8u64 + k
+                if (system >> core.to_u32()) & 1u64 == 1u64 {
+                    v.row_at("c", core, ui.Box { w: .Fixed(30.0), h: .Fixed(24.0) }) { mut v =>
+                        let on = (mask >> core.to_u32()) & 1u64 == 1u64
+                        let st = v.style(ui.Style {
+                            color: .Some(hex(if on { p.bg } else { p.muted })),
+                            bg: .Some(hex(if on { p.cpu } else { p.raised })),
+                            radius: 4.0, font: ui.Font.sized(11.0, ui.FACE_TABULAR_MONO),
+                        })
+                        v.button_box("b", "${core}", .Fixed(30.0), .Fixed(24.0), st, .ToggleCore(core))
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn details(mut v: ui.View<Msg>, s: State, i: u64, d: Detail) {
+    let p = palette(s.dark)
+    let card = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 8.0, pad: ui.Insets.all(12.0) })
+    let title = ink(mut v, p.text, 15.0, FACE_UI_SEMI)
+    let head = ink(mut v, p.muted, 12.0, FACE_UI_SEMI)
+    let efficient = d.priority == PRIORITY_LOW
+    v.scroll("details", ui.Box { w: .Fixed(PANEL_W), h: .Fill, gap: 7.0, style: card }) { mut v =>
+        v.text("name", s.rows[i].name, title)
+        fact(mut v, p, "d-pid", "PID", "${s.rows[i].pid}  (parent ${s.rows[i].parent})")
+        fact(mut v, p, "d-status", "Status", if s.rows[i].suspended { "Suspended" } else { "Running" })
+        fact(mut v, p, "d-user", "User", if d.user.is_empty() { "Not available" } else { d.user.clone() })
+        fact(mut v, p, "d-session", "Session", "${s.rows[i].session}")
+        fact(mut v, p, "d-time", "CPU time", cpu_time_text(s.rows[i].cpu_time))
+        fact(mut v, p, "d-peak", "Peak memory", bytes_text(s.rows[i].peak_memory))
+        fact(mut v, p, "d-commit", "Commit", bytes_text(s.rows[i].commit))
+        fact(mut v, p, "d-handles", "Handles", "${s.rows[i].handles}")
+        fact(mut v, p, "d-io", "Total I/O", bytes_text(s.rows[i].io_total))
+        fact(mut v, p, "d-path", "File", if d.path.is_empty() { "Not available" } else { d.path.clone() })
+        fact(mut v, p, "d-cmd", "Command", if d.command.is_empty() { "Not available" } else { d.command.clone() })
+        v.row("a1", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, p, "tree", "End tree", 132.0, p.danger, p.raised, .AskTree)
+            button(mut v, p, "susp", if s.rows[i].suspended { "Resume" } else { "Suspend" }, 132.0, p.text, p.raised, .Suspend(!s.rows[i].suspended))
+        }
+        v.row("a2", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, p, "open", "Open file location", 132.0, p.text, p.raised, .OpenFile)
+            button(mut v, p, "props", "Properties", 132.0, p.text, p.raised, .Properties)
+        }
+        v.row("a3", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, p, "web", "Search online", 132.0, p.text, p.raised, .SearchOnline)
+            toggle(mut v, p, "eco", "Efficiency mode", 132.0, efficient, .Efficiency(!efficient))
+        }
+        button(mut v, p, "dump", "Create dump file", 270.0, p.text, p.raised, .Dump)
+        let kept = rule_for(s, s.rows[i].name) is .Some(_)
+        toggle(mut v, p, "rule", if kept { "Priority remembered" } else { "Remember this priority" }, 270.0, kept, .RememberRule)
+        let warning = leak_hint(s.rows[i].mem_trail.view_of(), s.rows[i].handles)
+        if !warning.is_empty() { fact(mut v, p, "d-leak", "Possible leak", warning) }
+        if s.admin { fact(mut v, p, "d-net", "TCP traffic", rate_text(s.rows[i].net)) }
+        v.text("prio-h", "Priority: ${priority_text(d.priority)}", head)
+        v.row("pr1", ui.Box { gap: 6.0 }) { mut v =>
+            toggle(mut v, p, "low", "Low", 86.0, d.priority == PRIORITY_LOW, .Priority(PRIORITY_LOW))
+            toggle(mut v, p, "below", "Below", 86.0, d.priority == PRIORITY_BELOW, .Priority(PRIORITY_BELOW))
+            toggle(mut v, p, "normal", "Normal", 86.0, d.priority == PRIORITY_NORMAL, .Priority(PRIORITY_NORMAL))
+        }
+        v.row("pr2", ui.Box { gap: 6.0 }) { mut v =>
+            toggle(mut v, p, "above", "Above", 86.0, d.priority == PRIORITY_ABOVE, .Priority(PRIORITY_ABOVE))
+            toggle(mut v, p, "high", "High", 86.0, d.priority == PRIORITY_HIGH, .Priority(PRIORITY_HIGH))
+            toggle(mut v, p, "real", "Realtime", 86.0, d.priority == PRIORITY_REALTIME, .Priority(PRIORITY_REALTIME))
+        }
+        if d.system_affinity != 0u64 {
+            v.text("aff-h", "Processor affinity", head)
+            affinity_grid(mut v, p, d.affinity, d.system_affinity)
+        }
+    }
+}
+
+fn confirm_bar(mut v: ui.View<Msg>, s: State, t: Target) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), border: .Some(hex(p.danger)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+    let body = ink(mut v, p.text, 13.0, FACE_UI)
+    let name = match row_of(s, t.pid) {
+        .Some(i) => s.rows[i].name.clone()
+        .None => "this process"
+    }
+    let ask = if t.tree {
+        "End ${name} and everything it started (${tree_of(s, t.pid).len()} processes)? Unsaved work will be lost."
+    } else {
+        "End ${name} (PID ${t.pid})? Unsaved work in it will be lost."
+    }
+    v.row("confirm", ui.Box { align: .Center, gap: 10.0, style: bar }) { mut v =>
+        v.text_box("ask", ask, .Fill, .Hug, body)
+        button(mut v, p, "no", "Keep it", 90.0, p.text, p.raised, .Cancel)
+        button(mut v, p, "yes", if t.tree { "End tree" } else { "End process" }, 116.0, p.bg, p.danger, .ConfirmEnd)
+    }
+}
+
+fn marked_bar(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), border: .Some(hex(p.danger)), border_w: 1.0, radius: 8.0, pad: ui.Insets.all(10.0) })
+    let body = ink(mut v, p.text, 13.0, FACE_UI)
+    v.row("confirm-many", ui.Box { align: .Center, gap: 10.0, style: bar }) { mut v =>
+        v.text_box("ask", "End the ${s.marked.len()} marked processes? Unsaved work in them will be lost.", .Fill, .Hug, body)
+        button(mut v, p, "no", "Keep them", 100.0, p.text, p.raised, .Cancel)
+        button(mut v, p, "yes", "End all", 100.0, p.bg, p.danger, .ConfirmEnd)
+    }
+}
+
+pub fn processes_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let order = table(s)
+    let cols = columns(s)
+    let head = head_style(mut v, p)
+    let empty = ink(mut v, p.muted, 13.0, FACE_UI)
+    let picked = row_of(s, s.selected)
+    v.row("tools", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+        search_field(mut v, s, "Search by name, window title or PID")
+        button(mut v, p, "run-new", "Run new task", 112.0, p.text, p.raised, .RunToggle)
+        button(mut v, p, "export", "Export CSV", 96.0, p.text, p.raised, .Export)
+        if s.multi {
+            button(mut v, p, "end", "End ${s.marked.len()}", 86.0, if s.marked.is_empty() { p.muted } else { p.danger }, p.raised, .AskMarked)
+        } else {
+            button(mut v, p, "end", "End task", 86.0, if picked is .Some(_) { p.danger } else { p.muted }, p.raised, .AskEnd)
+        }
+    }
+    v.row("layout", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        toggle(mut v, p, "list-view", "List", 64.0, s.mode == .List, .SetView(.List))
+        toggle(mut v, p, "group-view", "Grouped", 82.0, s.mode == .Grouped, .SetView(.Grouped))
+        toggle(mut v, p, "tree-view", "Tree", 64.0, s.mode == .Tree, .SetView(.Tree))
+        v.space()
+        toggle(mut v, p, "who", "Who uses a file?", 126.0, s.file_open, .FileToggle)
+        toggle(mut v, p, "many", "Select several", 112.0, s.multi, .MultiSelect)
+        toggle(mut v, p, "cols", "Columns", 82.0, s.columns_open, .ColumnsPanel)
+    }
+    if s.columns_open { column_panel(mut v, s, cols) }
+    v.row("filters", ui.Box { align: .Center, gap: 6.0 }) { mut v =>
+        toggle(mut v, p, "all", "All", 64.0, s.filter == .All, .Only(.All))
+        toggle(mut v, p, "apps", "Apps", 64.0, s.filter == .Apps, .Only(.Apps))
+        toggle(mut v, p, "bg", "Background", 100.0, s.filter == .Background, .Only(.Background))
+        v.space()
+        toggle(mut v, p, "fast", "Fast", 60.0, s.speed == .High, .SetSpeed(.High))
+        toggle(mut v, p, "norm", "Normal", 68.0, s.speed == .Normal, .SetSpeed(.Normal))
+        toggle(mut v, p, "slow", "Slow", 60.0, s.speed == .Low, .SetSpeed(.Low))
+        toggle(mut v, p, "pause", "Paused", 68.0, s.speed == .Paused, .SetSpeed(.Paused))
+    }
+    v.row("body", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.col("table", ui.Box { h: .Fill, gap: 6.0 }) { mut v =>
+            v.row("head", ui.Box { gap: 6.0, style: head }) { mut v =>
+                sort_head(mut v, s, "h-name", "Name", .Name, .Fill)
+                for k in 0..cols.len() {
+                    if !cols[k].shown { continue }
+                    let title = column_title(cols[k].column)
+                    sort_head(mut v, s, title, title, column_sort(cols[k].column), .Fixed(cols[k].width))
+                }
+            }
+            v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+                if order.len() == 0u64 {
+                    v.text("empty", "No process matches the search and filter.", empty)
+                }
+                for k in 0..order.len() { process_row(mut v, s, order[k], cols) }
+            }
+        }
+        if picked is .Some(i) {
+            if s.detail is .Some(d) {
+                if d.pid == s.selected { details(mut v, s, i, d) }
+            }
+        }
+    }
+    if s.ask_marked {
+        marked_bar(mut v, s)
+    } else if s.pending is .Some(t) {
+        confirm_bar(mut v, s, t)
+    } else {
+        status_bar(mut v, s, "Up / Down to select    Delete to end task    Esc to close")
+    }
+}

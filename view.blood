@@ -1,0 +1,333 @@
+namespace taskman
+
+// Shared look, widgets, and the app frame. Colors and layout follow DESIGN.md.
+
+/// The colors of one theme.
+@derive(Copy)
+pub struct Pal {
+    pub bg: u32
+    pub rail: u32
+    pub raised: u32
+    pub line: u32
+    pub text: u32
+    pub muted: u32
+    pub cpu: u32
+    pub mem: u32
+    pub disk: u32
+    pub net: u32
+    pub gpu: u32
+    pub danger: u32
+}
+
+pub fn palette(dark: bool) -> Pal {
+    if dark {
+        Pal {
+            bg: 0x171513u32, rail: 0x1f1c19u32, raised: 0x2a2621u32, line: 0x35312bu32,
+            text: 0xf1ece4u32, muted: 0xa89f91u32, cpu: 0xf0a63au32, mem: 0x53c2b0u32,
+            disk: 0x9ccc65u32, net: 0xd98bc0u32, gpu: 0x7fa7e8u32, danger: 0xe5534bu32,
+        }
+    } else {
+        Pal {
+            bg: 0xfaf8f5u32, rail: 0xf0ece6u32, raised: 0xe6e1d9u32, line: 0xd3ccc1u32,
+            text: 0x1f1b16u32, muted: 0x60584du32, cpu: 0x8f5400u32, mem: 0x0b6e62u32,
+            disk: 0x3f6b14u32, net: 0x93357au32, gpu: 0x2c57a8u32, danger: 0xb3261eu32,
+        }
+    }
+}
+
+pub const RAIL_W: f32 = 216.0
+pub const PANEL_W: f32 = 296.0
+pub const ROW_H: f32 = 28.0
+
+pub fn hex(rgb: u32) -> ui.Color { ui.Color.from_rgb(rgb, 1.0) }
+
+pub fn tint(rgb: u32, alpha: f32) -> ui.Color { ui.Color.from_rgb(rgb, alpha) }
+
+pub fn ink(mut v: ui.View<Msg>, rgb: u32, size: f32, face: u8) -> ui.StyleId {
+    v.style(ui.Style { color: .Some(hex(rgb)), font: ui.Font.sized(size, face) })
+}
+
+pub fn number(mut v: ui.View<Msg>, rgb: u32, size: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(hex(rgb)),
+        font: ui.Font.aligned(size, ui.FACE_TABULAR_MONO, ui.TextAlign.Right),
+    })
+}
+
+/// A right-aligned figure on a tint of `rgb`; `amount` runs from 0 to 1.
+pub fn cell(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, rgb: u32, amount: f32) {
+    let a: f32 = if amount > 1.0 { 0.45 } else { amount * 0.45 }
+    let back = v.style(ui.Style { bg: .Some(tint(rgb, a)), radius: 4.0, pad: ui.Insets.xy(4.0, 0.0) })
+    let text = number(mut v, p.text, 12.5)
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(22.0), align: .Center, style: back }) { mut v =>
+        v.text_box("v", label, .Fill, .Hug, text)
+    }
+}
+
+pub fn button(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, fg: u32, bg: u32, move msg: Msg) {
+    let st = v.style(ui.Style {
+        color: .Some(hex(fg)),
+        bg: .Some(hex(bg)),
+        // A filled button keeps its fill on hover, so its label stays readable.
+        hover_bg: .Some(hex(if bg == p.raised { p.line } else { bg })),
+        pressed_bg: .Some(hex(if bg == p.raised { p.line } else { bg })),
+        border: .Some(hex(p.line)),
+        border_w: 1.0,
+        radius: 6.0,
+        font: ui.Font.sized(12.5, FACE_UI_SEMI),
+    })
+    v.button_box(key, label, .Fixed(w), .Fixed(32.0), st, move msg)
+}
+
+/// A button that reads as chosen when `on`.
+pub fn toggle(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: f32, on: bool, move msg: Msg) {
+    button(mut v, p, key, label, w, if on { p.bg } else { p.text }, if on { p.cpu } else { p.raised }, move msg)
+}
+
+pub fn sort_head(mut v: ui.View<Msg>, s: State, key: str, label: str, sort: SortKey, w: ui.Sizing) {
+    let p = palette(s.dark)
+    let on = s.sort == sort
+    let arrow = if !on { "" } else if s.descending { " ↓" } else { " ↑" }
+    let st = v.style(ui.Style {
+        color: .Some(hex(if on { p.text } else { p.muted })),
+        bg: .Some(hex(p.rail)),
+        hover_bg: .Some(hex(p.raised)),
+        font: ui.Font.sized(12.0, FACE_UI_SEMI),
+    })
+    v.button_box(key, "${label}${arrow}", w, .Fixed(28.0), st, .Sort(sort))
+}
+
+pub fn head_style(mut v: ui.View<Msg>, p: Pal) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 6.0, pad: ui.Insets.xy(8.0, 0.0) })
+}
+
+pub fn row_style(mut v: ui.View<Msg>, p: Pal, selected: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(if selected { hex(p.line) } else { hex(p.bg) }),
+        hover_bg: .Some(hex(p.raised)),
+        radius: 4.0,
+    })
+}
+
+pub fn field_style(mut v: ui.View<Msg>, p: Pal) -> ui.StyleId {
+    v.style(ui.Style {
+        color: .Some(hex(p.text)), bg: .Some(hex(p.rail)),
+        border: .Some(hex(p.line)), border_w: 1.0, radius: 6.0,
+    })
+}
+
+pub fn search_field(mut v: ui.View<Msg>, s: State, hint: str) {
+    let p = palette(s.dark)
+    let st = field_style(mut v, p)
+    v.field("search", hint, s.query, ui.FieldSpec { w: .Fill, style: st }, { move q => Msg.Search(move q) })
+}
+
+pub fn status_bar(mut v: ui.View<Msg>, s: State, hint: str) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 8.0, pad: ui.Insets.all(10.0) })
+    let body = ink(mut v, p.text, 13.0, FACE_UI)
+    let quiet = ink(mut v, p.muted, 12.0, FACE_UI)
+    v.row("status", ui.Box { align: .Center, style: bar }) { mut v =>
+        if s.notice.is_empty() {
+            v.text_box("hint", hint, .Fill, .Hug, quiet)
+        } else {
+            v.text_box("note", s.notice, .Fill, .Hug, body)
+        }
+    }
+}
+
+fn nav_item(mut v: ui.View<Msg>, p: Pal, key: str, art: ui.ImageId, title: str, value: str, active: bool, page: Page) {
+    let box_style = v.style(ui.Style {
+        bg: .Some(if active { hex(p.raised) } else { hex(p.rail) }),
+        hover_bg: .Some(hex(p.raised)),
+        radius: 8.0,
+        pad: ui.Insets.xy(12.0, 10.0),
+    })
+    let name = ink(mut v, if active { p.text } else { p.muted }, 13.0, FACE_UI_SEMI)
+    let figure = number(mut v, p.muted, 12.0)
+    v.row(key, ui.Box { align: .Center, gap: 8.0, style: box_style }) { mut v =>
+        icon_slot(mut v, art)
+        v.text("name", title, name)
+        v.space()
+        v.text("value", value, figure)
+    }
+    v.on_click(.Open(page))
+}
+
+fn rail(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let side = v.style(ui.Style { bg: .Some(hex(p.rail)), pad: ui.Insets.all(10.0) })
+    let brand = ink(mut v, p.text, 16.0, FACE_UI_BOLD)
+    let small = ink(mut v, p.muted, 12.0, FACE_UI)
+    let cpu = v.spring("cpu-meter", s.cpu, motion.REFLOW)
+    let mem = v.spring("mem-meter", percent(s.mem_used, s.mem_total), motion.REFLOW)
+    v.col("rail", ui.Box { w: .Fixed(RAIL_W), h: .Fill, gap: 4.0, style: side }) { mut v =>
+        v.text("brand", "Task Manager", brand)
+        // No fill, so the rail shows through; the outline still marks it as a button.
+        let clear = v.style(ui.Style {
+            color: .Some(hex(p.muted)),
+            bg: .Some(tint(p.rail, 0.0)),
+            hover_bg: .Some(hex(p.raised)),
+            pressed_bg: .Some(hex(p.line)),
+            border: .Some(hex(p.line)),
+            border_w: 1.0,
+            radius: 8.0,
+            font: ui.Font.sized(12.5, FACE_UI_SEMI),
+        })
+        v.button_box("palette", "Commands   Ctrl+K", .Fixed(RAIL_W - 20.0), .Fixed(32.0), clear, .PaletteToggle)
+        nav_item(mut v, p, "n-proc", icon_of(s, "nav:processes"), "Processes", "${s.rows.len()}", s.page == .Processes, .Processes)
+        nav_item(mut v, p, "n-perf", icon_of(s, "nav:performance"), "Performance", "${one_decimal(cpu)}%", s.page == .Performance, .Performance)
+        nav_item(mut v, p, "n-hist", icon_of(s, "nav:history"), "App history", "", s.page == .History, .History)
+        nav_item(mut v, p, "n-start", icon_of(s, "nav:startup"), "Startup apps", "", s.page == .Startup, .Startup)
+        nav_item(mut v, p, "n-users", icon_of(s, "nav:users"), "Users", "", s.page == .Users, .Users)
+        nav_item(mut v, p, "n-svc", icon_of(s, "nav:services"), "Services", "", s.page == .Services, .Services)
+        nav_item(mut v, p, "n-dev", icon_of(s, "nav:devices"), "Devices", if s.job_running { "${s.job.percent}%" } else { "" }, s.page == .Devices, .Devices)
+        nav_item(mut v, p, "n-set", icon_of(s, "nav:settings"), "Settings", "", s.page == .Settings, .Settings)
+        v.text("cpu", "CPU ${one_decimal(cpu)}%", small)
+        chart(mut v, p, "spark-cpu", s.cpu_history.view_of(), RAIL_W - 20.0, 30.0, p.cpu, 100.0, false, 60u64)
+        v.text("mem", "Memory ${one_decimal(mem)}%", small)
+        chart(mut v, p, "spark-mem", s.mem_history.view_of(), RAIL_W - 20.0, 30.0, p.mem, 100.0, false, 60u64)
+        v.text("up", "Up ${uptime_text(s.uptime_ms)}", small)
+        v.text("admin", if s.admin { "Running as administrator" } else { "Standard user" }, small)
+        if !s.admin {
+            button(mut v, p, "elevate", "Restart as admin", RAIL_W - 20.0, p.text, p.raised, .Elevate)
+        }
+    }
+}
+
+/// A filled area chart of the last `span` samples, scaled to `top`, newest at the right edge.
+pub fn chart(mut v: ui.View<Msg>, p: Pal, key: str, values: [f32], w: f32, h: f32, rgb: u32, top: f32, grid: bool, span: u64) {
+    v.canvas(key, ui.Size { w, h }) { c, _t =>
+        if grid {
+            for q in 0..5u64 {
+                let y = h * q.to_f32() / 4.0
+                c.line(ui.canvas.Pt { x: 0.0, y }, ui.canvas.Pt { x: w, y },
+                    ui.canvas.StrokeStyle { width: 1.0, ink: hex(p.line) })
+            }
+        }
+        let n = values.len()
+        if n < 2u64 || top <= 0.0 || span < 2u64 { return }
+        let step = w / (span - 1u64).to_f32()
+        let shown: u64 = if n > span { span } else { n }
+        // At most 300 segments: a long span is drawn from the peak of each few samples.
+        let stride: u64 = if shown > 300u64 { shown / 300u64 } else { 1u64 }
+        let first = n - shown
+        let i = first + stride
+        let prev = values[first]
+        let prev_x = w - step * (shown - 1u64).to_f32()
+        while i < n + stride - 1u64 {
+            let at: u64 = if i < n { i } else { n - 1u64 }
+            let value = values[at]
+            let k = at
+            while k + stride > at && k > first {
+                if values[k] > value { value = values[k] }
+                k -= 1u64
+            }
+            let x = w - step * (n - 1u64 - at).to_f32()
+            let a = ui.canvas.Pt { x: prev_x, y: h - h * prev / top }
+            let b = ui.canvas.Pt { x, y: h - h * value / top }
+            prev = value
+            prev_x = x
+            i += stride
+            let fill = tint(rgb, 0.16)
+            let a0 = ui.canvas.Pt { x: a.x, y: h }
+            let b0 = ui.canvas.Pt { x: b.x, y: h }
+            c.tri_solid(a, b, b0, fill, 0u32)
+            c.tri_solid(a, b0, a0, fill, 0u32)
+            c.line(a, b, ui.canvas.StrokeStyle { width: 1.5, ink: hex(rgb) })
+        }
+    }
+}
+
+fn run_bar(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let bar = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 8.0, pad: ui.Insets.all(10.0) })
+    let st = field_style(mut v, p)
+    v.row("run", ui.Box { align: .Center, gap: 8.0, style: bar }) { mut v =>
+        v.field("run-text", "Program, folder or address to open", s.run_text,
+            ui.FieldSpec { w: .Fill, style: st }, { move q => Msg.RunText(move q) })
+        toggle(mut v, p, "run-admin", "As administrator", 140.0, s.run_elevated, .RunElevated)
+        button(mut v, p, "run-go", "Run", 72.0, p.bg, p.cpu, .RunGo)
+        button(mut v, p, "run-close", "Close", 72.0, p.text, p.raised, .RunToggle)
+    }
+}
+
+/// Commands filtered by what is typed.
+fn palette_panel(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let card = v.style(ui.Style { bg: .Some(hex(p.rail)), border: .Some(hex(p.cpu)), border_w: 1.0, radius: 10.0, pad: ui.Insets.all(10.0) })
+    let st = field_style(mut v, p)
+    let all = command_titles()
+    v.col("commands", ui.Box { gap: 4.0, style: card }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.field("command-text", "Type a command", s.palette_text,
+                ui.FieldSpec { w: .Fill, style: st }, { move q => Msg.PaletteText(move q) })
+            button(mut v, p, "command-close", "Close", 72.0, p.text, p.raised, .PaletteToggle)
+        }
+        v.scroll("command-list", ui.Box { h: .Fixed(196.0), gap: 2.0 }) { mut v =>
+            for k in 0..all.len() {
+                let title = all[k].clone()
+                if !found(title, s.palette_text) { continue }
+                let row = row_style(mut v, p, false)
+                let text = ink(mut v, p.text, 13.0, FACE_UI)
+                v.row_at("command", k, ui.Box { h: .Fixed(ROW_H), align: .Center, style: row, pad: ui.Insets.xy(10.0, 0.0) }) { mut v =>
+                    v.text_box("t", title, .Fill, .Hug, text)
+                }
+                v.on_click(.RunCommand(k))
+            }
+        }
+    }
+}
+
+/// Which processes have a file open.
+fn file_panel(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let card = v.style(ui.Style { bg: .Some(hex(p.rail)), radius: 10.0, pad: ui.Insets.all(10.0) })
+    let st = field_style(mut v, p)
+    let note = ink(mut v, p.muted, 12.5, FACE_UI)
+    v.col("who", ui.Box { gap: 6.0, style: card }) { mut v =>
+        v.row("top", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.field("file-text", "Full path of the file that is locked or in use", s.file_text,
+                ui.FieldSpec { w: .Fill, style: st }, { move q => Msg.FileText(move q) })
+            button(mut v, p, "find", "Who is using it?", 132.0, p.bg, p.cpu, .FindUsers)
+            button(mut v, p, "file-close", "Close", 72.0, p.text, p.raised, .FileToggle)
+        }
+        if !s.file_note.is_empty() { v.text("note", s.file_note, note) }
+        for k in 0..s.file_users.len() {
+            let pid = s.file_users[k]
+            let name = if row_of(s, pid) is .Some(i) { s.rows[i].name.clone() } else { "Process" }
+            v.row_at("user", k, ui.Box {}) { mut v =>
+                button(mut v, p, "go", "${name}  (PID ${pid})", 260.0, p.text, p.raised, .ShowProcess(pid))
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let p = palette(s.dark)
+    let root = v.style(ui.Style { bg: .Some(hex(p.bg)) })
+    let main_area = v.style(ui.Style { pad: ui.Insets.all(14.0) })
+    v.row("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        rail(mut v, s)
+        v.col("main", ui.Box { h: .Fill, gap: 10.0, style: main_area }) { mut v =>
+            if s.palette_open { palette_panel(mut v, s) }
+            if s.file_open { file_panel(mut v, s) }
+            if s.run_open { run_bar(mut v, s) }
+            match s.page {
+                .Processes => processes_page(mut v, s)
+                .Performance => performance_page(mut v, s)
+                .History => history_page(mut v, s)
+                .Startup => startup_page(mut v, s)
+                .Users => users_page(mut v, s)
+                .Services => services_page(mut v, s)
+                .Devices => devices_page(mut v, s)
+                .Settings => settings_page(mut v, s)
+            }
+        }
+    }
+    v.key(.Up, ui.Mods {}, .Move(false))
+    v.key(.Down, ui.Mods {}, .Move(true))
+    v.key(.Delete, ui.Mods {}, .AskEnd)
+    v.key(.Escape, ui.Mods {}, .Cancel)
+    v.key(.Char('k'), ui.Mods { ctrl: true }, .PaletteToggle)
+}

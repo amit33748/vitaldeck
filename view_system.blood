@@ -1,0 +1,181 @@
+namespace taskman
+
+// App history, Startup apps, Users and Services.
+
+fn column(mut v: ui.View<Msg>, p: Pal, key: str, label: str, w: ui.Sizing) {
+    let st = ink(mut v, p.muted, 12.0, FACE_UI_SEMI)
+    v.text_box(key, label, w, .Fixed(28.0), st)
+}
+
+pub fn history_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let usage = totals(s, false)
+    let head = head_style(mut v, p)
+    let art: Map<str, u32> = Map.new()
+    for i in 0..s.rows.len() { art.insert(s.rows[i].name.clone(), s.rows[i].icon.raw) }
+    v.row("tools", ui.Box { gap: 8.0 }) { mut v => search_field(mut v, s, "Search programs") }
+    v.row("head", ui.Box { gap: 6.0, align: .Center, style: head }) { mut v =>
+        column(mut v, p, "n", "Program", .Fill)
+        column(mut v, p, "c", "Processes", .Fixed(90.0))
+        column(mut v, p, "t", "CPU time", .Fixed(100.0))
+        column(mut v, p, "io", "Data read and written", .Fixed(160.0))
+        column(mut v, p, "m", "Memory now", .Fixed(100.0))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        for i in 0..usage.len() {
+            let base = row_style(mut v, p, false)
+            let name = ink(mut v, p.text, 13.0, FACE_UI)
+            let num = number(mut v, p.text, 12.5)
+            v.row_at("h", i, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 6.0, style: base, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                icon_slot(mut v, ui.ImageId { raw: art.lookup(usage[i].name.clone()) ?? 0u32 })
+                v.text_box("n", usage[i].name, .Fill, .Hug, name)
+                v.text_box("c", "${usage[i].count}", .Fixed(90.0), .Hug, num)
+                v.text_box("t", cpu_time_text(usage[i].cpu_time), .Fixed(100.0), .Hug, num)
+                v.text_box("io", bytes_text(usage[i].io_total), .Fixed(160.0), .Hug, num)
+                v.text_box("m", bytes_text(usage[i].memory), .Fixed(100.0), .Hug, num)
+            }
+        }
+    }
+    status_bar(mut v, s, "Totals for programs running now, each counted since it started. Closed programs are not included.")
+}
+
+pub fn users_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let usage = totals(s, true)
+    let head = head_style(mut v, p)
+    v.row("head", ui.Box { gap: 6.0, align: .Center, style: head }) { mut v =>
+        column(mut v, p, "n", "Account", .Fill)
+        column(mut v, p, "c", "Processes", .Fixed(100.0))
+        column(mut v, p, "cpu", "CPU", .Fixed(90.0))
+        column(mut v, p, "m", "Memory", .Fixed(110.0))
+        column(mut v, p, "io", "Total I/O", .Fixed(110.0))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        for i in 0..usage.len() {
+            let base = row_style(mut v, p, false)
+            let name = ink(mut v, p.text, 13.0, FACE_UI)
+            let num = number(mut v, p.text, 12.5)
+            v.row_at("u", i, ui.Box { h: .Fixed(34.0), align: .Center, gap: 6.0, style: base, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text_box("n", usage[i].name, .Fill, .Hug, name)
+                v.text_box("c", "${usage[i].count}", .Fixed(100.0), .Hug, num)
+                cell(mut v, p, "cpu", "${one_decimal(usage[i].cpu)}%", 90.0, p.cpu, usage[i].cpu / 20.0)
+                cell(mut v, p, "m", bytes_text(usage[i].memory), 110.0, p.mem, usage[i].memory.to_f32() / 10737418240.0)
+                v.text_box("io", bytes_text(usage[i].io_total), .Fixed(110.0), .Hug, num)
+            }
+        }
+    }
+    status_bar(mut v, s, "Processes grouped by the account that runs them.")
+}
+
+pub fn startup_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let head = head_style(mut v, p)
+    let empty = ink(mut v, p.muted, 13.0, FACE_UI)
+    v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
+        search_field(mut v, s, "Search startup apps")
+        button(mut v, p, "refresh", "Refresh", 90.0, p.text, p.raised, .Refresh)
+        button(mut v, p, "run-new", "Run new task", 112.0, p.text, p.raised, .RunToggle)
+    }
+    v.row("head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
+        column(mut v, p, "n", "Name", .Fixed(220.0))
+        column(mut v, p, "cmd", "Command", .Fill)
+        column(mut v, p, "src", "Set up for", .Fixed(150.0))
+        column(mut v, p, "on", "At sign-in", .Fixed(100.0))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        if s.startup.is_empty() { v.text("empty", "Nothing is set to start at sign-in.", empty) }
+        for i in 0..s.startup.len() {
+            if !found(s.startup[i].name, s.query) { continue }
+            let base = row_style(mut v, p, false)
+            let name = ink(mut v, if s.startup[i].enabled { p.text } else { p.muted }, 13.0, FACE_UI)
+            let dim = ink(mut v, p.muted, 12.0, FACE_UI)
+            v.row_at("s", i, ui.Box { h: .Fixed(38.0), align: .Center, gap: 8.0, style: base, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                let own = icon_of(s, program_of(s.startup[i].command))
+                icon_slot(mut v, if own.is_none() { icon_of(s, "generic") } else { own })
+                v.text_box("n", s.startup[i].name, .Fixed(220.0), .Hug, name)
+                v.text_box("cmd", s.startup[i].command, .Fill, .Hug, dim)
+                v.text_box("src", s.startup[i].source, .Fixed(150.0), .Hug, dim)
+                toggle(mut v, p, "on", if s.startup[i].enabled { "Enabled" } else { "Disabled" }, 100.0, s.startup[i].enabled, .Startup(i))
+            }
+        }
+    }
+    status_bar(mut v, s, "Click Enabled or Disabled to change it. Entries for all users need administrator rights.")
+}
+
+fn service_head(mut v: ui.View<Msg>, p: Pal, s: State, key: str, label: str, sort: ServiceSort, w: ui.Sizing) {
+    let on = s.service_sort == sort
+    let st = ink(mut v, if on { p.text } else { p.muted }, 12.0, FACE_UI_SEMI)
+    let shown = if !on { label.clone() } else if s.service_descending { "${label}  \u{2193}" } else { "${label}  \u{2191}" }
+    v.row(key, ui.Box { w, h: .Fixed(28.0), align: .Center }) { mut v => v.text("t", shown, st) }
+    v.on_click(.SortServices(sort))
+}
+
+pub fn services_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let head = head_style(mut v, p)
+    let chosen = !s.service.is_empty()
+    v.row("tools", ui.Box { gap: 8.0 }) { mut v =>
+        search_field(mut v, s, "Search services")
+        button(mut v, p, "start", "Start", 76.0, if chosen { p.text } else { p.muted }, p.raised, .Service(true))
+        button(mut v, p, "stop", "Stop", 76.0, if chosen { p.danger } else { p.muted }, p.raised, .Service(false))
+        button(mut v, p, "restart", "Restart", 90.0, if chosen { p.text } else { p.muted }, p.raised, .RestartService)
+        button(mut v, p, "refresh", "Refresh", 90.0, p.text, p.raised, .Refresh)
+    }
+    v.row("head", ui.Box { gap: 8.0, align: .Center, style: head }) { mut v =>
+        service_head(mut v, p, s, "n", "Name", .Name, .Fixed(220.0))
+        service_head(mut v, p, s, "d", "Description", .Description, .Fill)
+        service_head(mut v, p, s, "p", "PID", .Pid, .Fixed(70.0))
+        service_head(mut v, p, s, "s", "Status", .Status, .Fixed(90.0))
+        service_head(mut v, p, s, "g", "Group", .Group, .Fixed(160.0))
+    }
+    v.scroll("list", ui.Box { h: .Fill, gap: 1.0 }) { mut v =>
+        for i in service_order(s) {
+            let base = row_style(mut v, p, s.services[i].name == s.service)
+            let running = s.services[i].state == 4u32
+            let name = ink(mut v, p.text, 13.0, FACE_UI)
+            let dim = ink(mut v, p.muted, 12.5, FACE_UI)
+            let state = ink(mut v, if running { p.mem } else { p.muted }, 12.5, FACE_UI_SEMI)
+            let num = number(mut v, p.muted, 12.5)
+            v.row_at("v", i, ui.Box { h: .Fixed(ROW_H), align: .Center, gap: 8.0, style: base, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.text_box("n", s.services[i].name, .Fixed(220.0), .Hug, name)
+                v.text_box("d", s.services[i].title, .Fill, .Hug, dim)
+                v.text_box("p", if s.services[i].pid == 0u32 { "" } else { "${s.services[i].pid}" }, .Fixed(70.0), .Hug, num)
+                v.text_box("s", service_state(s.services[i].state), .Fixed(90.0), .Hug, state)
+                v.text_box("g", s.services[i].group, .Fixed(160.0), .Hug, dim)
+            }
+            v.on_click(.PickService(s.services[i].name.clone()))
+        }
+    }
+    status_bar(mut v, s, "Select a service, then Start or Stop. Both need administrator rights.")
+}
+
+pub fn settings_page(mut v: ui.View<Msg>, s: State) {
+    let p = palette(s.dark)
+    let head = ink(mut v, p.text, 14.0, FACE_UI_SEMI)
+    let note = ink(mut v, p.muted, 12.5, FACE_UI)
+    v.col("settings", ui.Box { h: .Fill, gap: 10.0 }) { mut v =>
+        v.text("theme-h", "Theme", head)
+        v.row("theme", ui.Box { gap: 6.0 }) { mut v =>
+            toggle(mut v, p, "sys", "Use Windows setting", 170.0, s.theme == .System, .Theme(.System))
+            toggle(mut v, p, "light", "Light", 90.0, s.theme == .Light, .Theme(.Light))
+            toggle(mut v, p, "dark", "Dark", 90.0, s.theme == .Dark, .Theme(.Dark))
+        }
+        v.text("win-h", "Window", head)
+        v.row("win", ui.Box { gap: 6.0 }) { mut v =>
+            toggle(mut v, p, "top", "Always on top", 140.0, s.on_top, .OnTop)
+        }
+        v.text("speed-h", "Update speed", head)
+        v.row("speed", ui.Box { gap: 6.0 }) { mut v =>
+            toggle(mut v, p, "fast", "Fast", 70.0, s.speed == .High, .SetSpeed(.High))
+            toggle(mut v, p, "norm", "Normal", 80.0, s.speed == .Normal, .SetSpeed(.Normal))
+            toggle(mut v, p, "slow", "Slow", 70.0, s.speed == .Low, .SetSpeed(.Low))
+            toggle(mut v, p, "pause", "Paused", 80.0, s.speed == .Paused, .SetSpeed(.Paused))
+        }
+        v.text("tools-h", "Windows tools", head)
+        v.row("tools", ui.Box { gap: 6.0 }) { mut v =>
+            button(mut v, p, "svc", "Open Services console", 180.0, p.text, p.raised, .OpenServices)
+            button(mut v, p, "run", "Run new task", 120.0, p.text, p.raised, .RunToggle)
+        }
+        v.text("about", "These settings, the process view, its columns and remembered priorities are kept for next time.", note)
+    }
+}

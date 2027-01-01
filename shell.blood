@@ -1,0 +1,81 @@
+namespace taskman
+
+// Launching programs, showing files, and reading the machine's processor name.
+
+pub shareable extern service ShellSys {
+    fn execute(owner: u64, @ptr verb: [u16], @ptr file: [u16], @ptr params: Option<[u16]>, @ptr dir: Option<[u16]>, show: i32) -> u64 = "ShellExecuteW";
+    fn object_properties(owner: u64, kind: u32, @ptr path: [u16], page: u64) -> i32 = "SHObjectProperties";
+    fn is_admin() -> i32 = "IsUserAnAdmin";
+    fn expand(@ptr src: [u16], @ptr mut dst: [u16], n: u32) -> u32 = "ExpandEnvironmentStringsW";
+    fn processors(group: u16) -> u32 = "GetActiveProcessorCount";
+    fn own_path(module: u64, @ptr mut buf: [u16], n: u32) -> u32 = "GetModuleFileNameW";
+    fn own_pid() -> u32 = "GetCurrentProcessId";
+}
+
+/// Splits a typed command into program and arguments. Quotes keep a path with spaces together.
+pub fn split_command(line: str) -> (str, str) {
+    let t = line.trim()
+    let bytes: [u8] = t
+    if bytes.is_empty() { return ("", "") }
+    let quoted = bytes[0u64] == '"'
+    let start: u64 = if quoted { 1u64 } else { 0u64 }
+    let end = start
+    while end < bytes.len() {
+        if quoted && bytes[end] == '"' { break }
+        if !quoted && bytes[end] == ' ' { break }
+        end += 1u64
+    }
+    let rest: u64 = if quoted && end < bytes.len() { end + 1u64 } else { end }
+    let program = std.text.from_utf8_lossy(bytes[start..end])
+    let args = std.text.from_utf8_lossy(bytes[rest..bytes.len()])
+    (program, args.trim().clone())
+}
+
+/// ShellExecute reports success as a value above 32.
+fn launch(verb: str, file: str, args: str) -> bool needs { ShellSys } {
+    let v = wz(verb)
+    let f = wz(file)
+    let a = wz(args)
+    let params: Option<[u16]> = if args.is_empty() { .None } else { .Some(a.view_of()) }
+    ShellSys.execute(0u64, v.view_of(), f.view_of(), params, .None, 1i32) > 32u64
+}
+
+pub fn run_task(line: str, elevated: bool) -> bool needs { ShellSys } {
+    let (program, args) = split_command(line)
+    if program.is_empty() { return false }
+    launch(if elevated { "runas" } else { "open" }, program, args)
+}
+
+pub fn open_location(path: str) -> bool needs { ShellSys } {
+    launch("open", "explorer.exe", "/select,\"${path}\"")
+}
+
+pub fn show_properties(path: str) -> bool needs { ShellSys } {
+    let p = wz(path)
+    // SHOP_FILEPATH = 2.
+    ShellSys.object_properties(0u64, 2u32, p.view_of(), 0u64) != 0i32
+}
+
+pub fn search_online(name: str) -> bool needs { ShellSys } {
+    let clean = name.replace(" ", "+").replace("&", "").replace("#", "")
+    launch("open", "https://www.bing.com/search?q=${clean}", "")
+}
+
+pub fn expand_env(s: str) -> str needs { ShellSys } {
+    let src = wz(s)
+    let dst = units(1024u64)
+    if ShellSys.expand(src.view_of(), mut dst, 1024u32) == 0u32 { return s.clone() }
+    wide_units(dst.view_of())
+}
+
+/// Starts sensors.ps1 without a window. It inherits this program's rights and ends when it does.
+pub fn start_sensors(folder: str, out: str) -> bool needs { ShellSys } {
+    let verb = wz("open")
+    let file = wz(expand_env("%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe"))
+    let args = wz("-NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -WindowStyle Hidden -File \"${folder}sensors.ps1\" -Parent ${ShellSys.own_pid()} -Out \"${out}\"")
+    ShellSys.execute(0u64, verb.view_of(), file.view_of(), .Some(args.view_of()), .None, 0i32) > 32u64
+}
+
+pub fn restart_elevated(path: str) -> bool needs { ShellSys } {
+    launch("runas", path, "")
+}

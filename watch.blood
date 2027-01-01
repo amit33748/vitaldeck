@@ -1,0 +1,158 @@
+namespace taskman
+
+// Per-process trails and leak hints, who holds a file, and per-process TCP traffic.
+
+const TRAIL: u64 = 40u64
+const MEGABYTE: u64 = 1048576u64
+
+pub fn longer(trail: Vec<f32>, value: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let skip: u64 = if trail.len() >= TRAIL { trail.len() - TRAIL + 1u64 } else { 0u64 }
+    for i in skip..trail.len() { out.push(trail[i]) }
+    out.push(value)
+    out
+}
+
+pub fn longer_bytes(trail: Vec<u64>, value: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let skip: u64 = if trail.len() >= TRAIL { trail.len() - TRAIL + 1u64 } else { 0u64 }
+    for i in skip..trail.len() { out.push(trail[i]) }
+    out.push(value)
+    out
+}
+
+/// A hint, not proof: memory that rose through the whole trail, or a very large handle count.
+/// `trail` holds one memory figure every ten seconds.
+pub fn leak_hint(trail: [u64], handles: u32) -> str {
+    if handles > 20000u32 { return "Holds an unusual number of handles" }
+    if trail.len() < 24u64 { return "" }
+    let first = trail[0u64]
+    let last = trail[trail.len() - 1u64]
+    if last < first + 100u64 * MEGABYTE || last < first + first / 4u64 { return "" }
+    let drops: u64 = 0u64
+    for i in 1..trail.len() {
+        if trail[i] < trail[i - 1u64] { drops += 1u64 }
+    }
+    if drops * 6u64 > trail.len() { "" } else { "Memory keeps growing" }
+}
+
+pub shareable extern service UseSys {
+    fn start(mut session: u32, flags: u32, @ptr mut key: [u16]) -> u32 = "RmStartSession";
+    fn register(session: u32, files: u32, names: u64, apps: u32, app_list: u64, services: u32, service_list: u64) -> u32 = "RmRegisterResources";
+    fn list(session: u32, mut needed: u32, mut count: u32, info: u64, mut reasons: u32) -> u32 = "RmGetList";
+    fn end(session: u32) -> u32 = "RmEndSession";
+}
+
+const USER_SIZE: u64 = 668u64
+const USERS_MAX: u32 = 64u32
+
+/// The PIDs of the processes that have a file open, according to Windows' Restart Manager.
+pub fn users_of(path: str) -> Vec<u32> needs { UseSys, MemSys } {
+    let out: Vec<u32> = []
+    let session: u32 = 0u32
+    let key = units(40u64)
+    if UseSys.start(mut session, 0u32, mut key) != 0u32 { return out }
+    defer { let _ = UseSys.end(session) }
+    let wide = wz(path)
+    let text = mem_alloc(wide.len() * 2u64)
+    let names = mem_alloc(8u64)
+    let info = mem_alloc(USER_SIZE * USERS_MAX.to_u64())
+    defer {
+        if text != 0u64 { mem_free(text) }
+        if names != 0u64 { mem_free(names) }
+        if info != 0u64 { mem_free(info) }
+    }
+    if text == 0u64 || names == 0u64 || info == 0u64 { return out }
+    mem_write(text, wide.view_of())
+    // The list of file names is one pointer to that text.
+    let pointer: Vec<u16> = []
+    for i in 0..4u64 { pointer.push(((text >> (i.to_u32() * 16u32)) & 0xFFFFu64).to_u16()) }
+    mem_write(names, pointer.view_of())
+    if UseSys.register(session, 1u32, names, 0u32, 0u64, 0u32, 0u64) != 0u32 { return out }
+    let needed: u32 = 0u32
+    let count = USERS_MAX
+    let reasons: u32 = 0u32
+    if UseSys.list(session, mut needed, mut count, info, mut reasons) != 0u32 { return out }
+    let raw = mem_read(info, USER_SIZE * count.to_u64())
+    for i in 0..count.to_u64() { out.push(u32_at(raw.view_of(), i * USER_SIZE)) }
+    out
+}
+
+pub shareable extern service NetSys {
+    fn tcp_table(table: u64, mut size: u32, order: i32, family: u32, class: u32, reserved: u32) -> u32 = "GetExtendedTcpTable";
+    fn set_stats(row: u64, kind: u32, rw: u64, version: u32, size: u32, offset: u32) -> u32 = "SetPerTcpConnectionEStats";
+    fn get_stats(row: u64, kind: u32, rw: u64, rw_version: u32, rw_size: u32, ros: u64, ros_version: u32, ros_size: u32,
+        rod: u64, rod_version: u32, rod_size: u32) -> u32 = "GetPerTcpConnectionEStats";
+}
+
+/// One connection's owner and the bytes it has moved in both directions so far.
+pub struct Flow {
+    pub key: str
+    pub pid: u32
+    pub bytes: u64
+}
+
+const TABLE_ROW: u64 = 24u64
+const STATS_SIZE: u64 = 96u64
+
+/// IPv4 TCP connections with their byte counts. Counting needs administrator rights.
+pub fn tcp_flows() -> Vec<Flow> needs { NetSys, MemSys } {
+    let out: Vec<Flow> = []
+    let size: u32 = 0u32
+    // AF_INET = 2, TCP_TABLE_OWNER_PID_ALL = 5.
+    let _ = NetSys.tcp_table(0u64, mut size, 0i32, 2u32, 5u32, 0u32)
+    if size == 0u32 { return out }
+    size += 4096u32
+    let table = mem_alloc(size.to_u64())
+    let row = mem_alloc(20u64)
+    let on = mem_alloc(8u64)
+    let stats = mem_alloc(STATS_SIZE)
+    defer {
+        if table != 0u64 { mem_free(table) }
+        if row != 0u64 { mem_free(row) }
+        if on != 0u64 { mem_free(on) }
+        if stats != 0u64 { mem_free(stats) }
+    }
+    if table == 0u64 || row == 0u64 || on == 0u64 || stats == 0u64 { return out }
+    if NetSys.tcp_table(table, mut size, 0i32, 2u32, 5u32, 0u32) != 0u32 { return out }
+    let enable: Vec<u16> = [1u16]
+    mem_write(on, enable.view_of())
+    let raw = mem_read(table, size.to_u64())
+    let b = raw.view_of()
+    let count = u32_at(b, 0u64).to_u64()
+    for i in 0..count {
+        let at = 4u64 + i * TABLE_ROW
+        if at + TABLE_ROW > size.to_u64() { break }
+        // Only established connections (state 5) carry traffic.
+        if u32_at(b, at) != 5u32 { continue }
+        // MIB_TCPROW is the first five fields.
+        let head: Vec<u16> = []
+        for k in 0..10u64 { head.push(u16_at(b, at + k * 2u64)) }
+        mem_write(row, head.view_of())
+        // TcpConnectionEstatsData = 1.
+        let _ = NetSys.set_stats(row, 1u32, on, 0u32, 1u32, 0u32)
+        if NetSys.get_stats(row, 1u32, 0u64, 0u32, 0u32, 0u64, 0u32, 0u32, stats, 0u32, STATS_SIZE.to_u32()) != 0u32 { continue }
+        let figures = mem_read(stats, STATS_SIZE)
+        let f = figures.view_of()
+        out.push(Flow {
+            key: "${u32_at(b, at + 4u64)}:${u32_at(b, at + 8u64)}-${u32_at(b, at + 12u64)}:${u32_at(b, at + 16u64)}",
+            pid: u32_at(b, at + 20u64),
+            bytes: u64_at(f, 0u64) + u64_at(f, 16u64),
+        })
+    }
+    out
+}
+
+/// Bytes per second for each process, from two readings `ms` apart.
+pub fn traffic(before: Map<str, u64>, now: Vec<Flow>, ms: u64) -> Map<u32, u64> {
+    let out: Map<u32, u64> = Map.new()
+    if ms == 0u64 { return out }
+    for i in 0..now.len() {
+        let old = before.lookup(now[i].key.clone()) ?? now[i].bytes
+        if now[i].bytes <= old { continue }
+        let rate = (now[i].bytes - old) * 1000u64 / ms
+        let so_far = out.lookup(now[i].pid) ?? 0u64
+        out.insert(now[i].pid, so_far + rate)
+    }
+    out
+}

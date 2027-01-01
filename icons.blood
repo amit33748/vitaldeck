@@ -1,0 +1,74 @@
+namespace taskman
+
+// A program's icon as RGBA pixels, ready to upload.
+
+pub shareable extern service IconSys {
+    fn extract(@ptr path: [u16], index: i32, mut large: u64, mut small: u64, n: u32) -> u32 = "ExtractIconExW";
+    fn destroy_icon(icon: u64) -> i32 = "DestroyIcon";
+    fn send(window: u64, message: u32, wparam: u64, lparam: u64) -> u64 = "SendMessageW";
+    fn create_dc(like: u64) -> u64 = "CreateCompatibleDC";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+    fn create_section(dc: u64, @ptr header: [u32], usage: u32, mut bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject";
+    fn delete_object(object: u64) -> i32 = "DeleteObject";
+    fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, frame: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx";
+}
+
+pub const ICON_SIDE: u64 = 32u64
+
+/// Renders an icon handle into straight-alpha RGBA8. Empty when Windows cannot draw it.
+fn pixels_of(icon: u64) -> Vec<u8> needs { IconSys, MemSys } {
+    let out: Vec<u8> = []
+    let dc = IconSys.create_dc(0u64)
+    if dc == 0u64 { return out }
+    defer { let _ = IconSys.delete_dc(dc) }
+    // BITMAPINFOHEADER: size 40, width 32, height -32 (top-down), 1 plane, 32 bits, no compression.
+    let header: Vec<u32> = [40u32, 32u32, 0xFFFF_FFE0u32, 0x0020_0001u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32]
+    let bits: u64 = 0u64
+    let bitmap = IconSys.create_section(dc, header.view_of(), 0u32, mut bits, 0u64, 0u32)
+    if bitmap == 0u64 { return out }
+    defer { let _ = IconSys.delete_object(bitmap) }
+    let old = IconSys.select(dc, bitmap)
+    defer { let _ = IconSys.select(dc, old) }
+    // DI_NORMAL = 3
+    if IconSys.draw_icon(dc, 0i32, 0i32, icon, 32i32, 32i32, 0u32, 0u64, 3u32) == 0i32 { return out }
+    let raw = mem_read(bits, ICON_SIDE * ICON_SIDE * 4u64)
+    let b = raw.view_of()
+    let has_alpha = false
+    for i in 0..(ICON_SIDE * ICON_SIDE) {
+        if b[i * 4u64 + 3u64] != 0u8 { has_alpha = true; break }
+    }
+    for i in 0..(ICON_SIDE * ICON_SIDE) {
+        let at = i * 4u64
+        let blue = b[at].to_u32()
+        let green = b[at + 1u64].to_u32()
+        let red = b[at + 2u64].to_u32()
+        // Old icons carry no alpha: treat anything painted as opaque.
+        let alpha: u32 = if has_alpha { b[at + 3u64].to_u32() } else if blue + green + red > 0u32 { 255u32 } else { 0u32 }
+        // DrawIconEx leaves colors premultiplied; undo that.
+        let scale: u32 = if alpha == 0u32 || !has_alpha { 255u32 } else { alpha }
+        let r = red * 255u32 / scale
+        let g = green * 255u32 / scale
+        let bl = blue * 255u32 / scale
+        out.push((if r > 255u32 { 255u32 } else { r }).to_u8())
+        out.push((if g > 255u32 { 255u32 } else { g }).to_u8())
+        out.push((if bl > 255u32 { 255u32 } else { bl }).to_u8())
+        out.push(alpha.to_u8())
+    }
+    out
+}
+
+/// The icon stored in a file. `index` picks one of several.
+pub fn icon_pixels(path: str, index: i32) -> Vec<u8> needs { IconSys, MemSys } {
+    let p = wz(path)
+    let large: u64 = 0u64
+    let small: u64 = 0u64
+    if IconSys.extract(p.view_of(), index, mut large, mut small, 1u32) == 0u32 { return [] }
+    defer {
+        if large != 0u64 { let _ = IconSys.destroy_icon(large) }
+        if small != 0u64 { let _ = IconSys.destroy_icon(small) }
+    }
+    let icon = if large != 0u64 { large } else { small }
+    if icon == 0u64 { return [] }
+    pixels_of(icon)
+}
